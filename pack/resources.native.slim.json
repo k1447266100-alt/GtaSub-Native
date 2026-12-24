@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "resources": [
+    {
+      "id": "radio",
+      "enabled": true,
+      "revision": "native-probe-slim",
+      "database": "gtasub_subs.pack.sqlite"
+    },
+    {
+      "id": "music",
+      "enabled": true,
+      "revision": "native-probe-slim",
+      "database": "gtasub_subs.pack.sqlite"
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "edition": "native_slim",
+  "label": "原生对外精简版（我们编译的只读字幕包）",
+  "output_prefix": "GtaSub_native_slim",
+  "exe_src": "native\\GtaSubNative.exe",
+  "exe_dst": "GtaSubNative.exe",
+  "gameSub_include": [
+    "app",
+    "ui",
+    "runtime",
+    "probe_map.sqlite",
+    "catalog.vsc"
+  ],
+  "gameSub_exclude": [
+    "runtime/libcrypto-3.dll",
+    "runtime/libssl-3.dll",
+    "runtime/_ssl.pyd",
+    "runtime/pythonw.exe"
+  ],
+  "require_probe_assets": true,
+  "require_catalog": true,
+  "extra_files": [
+    {"src": "E:\\xl\\GtaSub\\tools\\AudioProbe\\AudioProbe.asi", "dst": "GtaSub.asi"},
+    {"src": "E:\\xl\\GtaSub\\tools\\原生精简版说明.txt", "dst": "先看这里-安装步骤.txt"},
+    {"src": "E:\\xl\\GtaSub\\tools\\resources.native.slim.json", "dst": "GameSub\\resources.json"},
+    {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\gtasub_subs.pack.sqlite", "dst": "GameSub\\gtasub_subs.pack.sqlite"},
+    {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\police-slim.pack", "dst": "GameSub\\police\\police-slim.pack"},
+    {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\libs.keep", "dst": "GameSub\\libs\\.keep"},
+    {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\speaker_keys.json", "dst": "GameSub\\npc\\speaker_keys.json"}
+  ]
+}

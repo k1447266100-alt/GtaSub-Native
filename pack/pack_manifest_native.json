@@ -1,0 +1,33 @@
+{
+  "edition": "native",
+  "label": "原生版（ViceHook / AudioProbe，纯探针精简）",
+  "output_prefix": "GtaSub_native",
+  "exe_src": "native\\GtaSubNative.exe",
+  "exe_dst": "GtaSubNative.exe",
+  "gameSub_include": [
+    "app",
+    "ui",
+    "runtime",
+    "resources.json",
+    "catalog.vsc",
+    "probe_map.sqlite",
+    "music/tracks.sqlite",
+    "music/subtitles.zh-Hans.sqlite",
+    "radio/tracks.sqlite",
+    "radio/subtitles.zh-Hans.sqlite"
+  ],
+  "gameSub_exclude": [
+    "app/gamesub/__pycache__"
+  ],
+  "require_probe_assets": true,
+  "extra_files": [
+    {"src": "E:\\xl\\GtaSub\\tools\\AudioProbe\\AudioProbe.asi", "dst": "GtaSub.asi"},
+    {"src": "E:\\xl\\GtaSub\\tools\\build_probe_map.py", "dst": "tools\\build_probe_map.py"},
+    {"src": "E:\\xl\\GtaSub\\tools\\build_native_speech_db.py", "dst": "tools\\build_native_speech_db.py"},
+    {"src": "E:\\xl\\GtaSub\\tools\\resources.native.json", "dst": "GameSub\\resources.json"},
+    {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\npc.subtitles.native.sqlite", "dst": "GameSub\\npc\\subtitles.zh-Hans.sqlite"},
+    {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\police.subtitles.native.sqlite", "dst": "GameSub\\police\\2026.12.9-mile-zero\\unified.subtitles.zh-Hans.sqlite"},
+    {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\libs.keep", "dst": "GameSub\\libs\\.keep"},
+    {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\speaker_keys.json", "dst": "GameSub\\npc\\speaker_keys.json"}
+  ]
+}

@@ -1,0 +1,37 @@
+====================================
+GtaSub 原生精简版 · 三步装好
+====================================
+
+第 1 步：放文件夹
+把解压出来的整个 GtaSub 文件夹放进：
+    VODKA\mods\
+
+放好后应该看到：
+    VODKA\mods\GtaSub\GtaSubNative.exe
+
+
+第 2 步：放插件
+把 GtaSub 文件夹里的 GtaSub.asi 复制到：
+    VODKA\mods\
+（提示已存在就选“替换”；如果之前装过旧的 AudioProbe.asi，把它删掉）
+
+放好后应该看到：
+    VODKA\mods\GtaSub.asi
+    VODKA\mods\GtaSub\GtaSubNative.exe
+
+
+第 3 步：开始游戏
+打开 VODKA →「模组」页，确认 GtaSub.asi 开关是打开的 → 点开始游戏。
+进入游戏后会自动启动字幕，不需要手动打开 GtaSub。
+
+
+注意
+- VODKA 模组页只显示 .asi / .dll。看到 GtaSub.asi 就对了，GtaSub 文件夹不会单独列出来。
+- 只要 GtaSub.asi 已启用，它就会自动拉起 GtaSubNative.exe。
+- 不要只放 GtaSub.asi 不放 GtaSub 文件夹。
+- 不要把 GtaSubNative.exe 直接丢进 mods 根目录。
+
+卸载：删掉 VODKA\mods\GtaSub 文件夹和 VODKA\mods\GtaSub.asi。
+
+没字幕时：先退出游戏，确认上面两个路径都对，再重新进一次。
+仍然没有，把 VODKA\mods\AudioProbe.log 和 GtaSub\gtasub.log 发给作者。
