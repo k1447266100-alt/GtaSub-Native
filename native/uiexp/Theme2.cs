@@ -1310,6 +1310,8 @@ static class Theme2
             {
                 if (e.KeyCode == Keys.Enter) { Commit(); e.Handled = true; e.SuppressKeyPress = true; }
                 else if (e.KeyCode == Keys.Escape) { Cancel(); e.Handled = true; e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.Up) { Step(1); edit.Text = host.Text; edit.SelectAll(); e.Handled = true; e.SuppressKeyPress = true; }
+                else if (e.KeyCode == Keys.Down) { Step(-1); edit.Text = host.Text; edit.SelectAll(); e.Handled = true; e.SuppressKeyPress = true; }
             };
             edit.LostFocus += delegate { if (editing) Commit(); };
             Controls.Add(edit);
