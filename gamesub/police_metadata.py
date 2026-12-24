@@ -595,10 +595,21 @@ class PoliceState:
         # 上一案已经静默（插件端卡片 90 秒没有新事实就收起了）：这份播报属于新一轮，
         # 旧档案里的地标/载具/支援单位/重大事件整份丢掉再收新事实，否则卡片收起后
         # 数据还挂着，下一案会先带着上一案的旧字段弹出来。
-        if last and stamp - last.get('updatedAt', stamp) > IDLE_RESET_SECONDS:
-            self.status.clear()
-            self.phase = ''
         delta = report.get('updates', {})
+        # 与插件端卡片的退场窗口对齐：上一案卡片已经收起后（区域警戒 8s / 空卡 25s /
+        # 有事实 90s），下一份播报属于新一轮，必须把上一案累计的嫌犯描述、衣着、威胁等
+        # 整份丢掉再收新事实；否则玩家逃离追捕、死亡被捕或卡片静默收掉后，新警情会带着
+        # 上一案的旧档案弹出来（以前只按 90 秒空闲清，短时间内的新案子会串旧描述）。
+        if last:
+            age = stamp - last.get('updatedAt', stamp)
+            prev_phase = str((self.status.get('wantedPhase') or {}).get('state') or '').lower()
+            has_facts = any(self.status.get(k) for k in
+                            ('wantedStyle', 'visual', 'search', 'location', 'mobility', 'threat', 'suspects'))
+            reset_after = 8 if prev_phase.startswith('heat') else (90 if has_facts else 25)
+            if age > reset_after:
+                self.status.clear()
+                self.phase = ''
+                last = {}
         if delta.get('clear'):
             # 收尾就是收尾：清空之后不能再往下走，否则末尾那条 lastReport 又会被
             # 写回 status，快照永远不是空集，插件那边看到的就是「只剩 lastReport 的卡」，
@@ -607,16 +618,13 @@ class PoliceState:
             self.cleared = True
             self.phase = ''
             return
-        # 离开「区域警戒」就是新一轮追捕：上一轮收场的支援单位（空中、战术、警犬、路障）
-        # 全部作废，否则调度喊「正在赶来」，卡片还挂着上一轮的「已到场」。
-        # 不能只认 heat→pursuit 一步：实际播报常见 heat → visual_lost → pursuit 中间绕一下
-        # （23:49:57 heat → 23:50:17 visual_lost → 23:50:51 pursuit），按「旧阶段是 heat、
-        # 新阶段不是 heat」判，中间夹哪一档都能清掉。
+        # 离开「区域警戒」就是新一轮追捕：插件端卡片在区域警戒 8 秒后已经整张收掉并丢了
+        # 本地档案；引擎这边也要把上一案累计的衣着/描述/支援单位等整份清掉，只收这份新播报，
+        # 否则重新发现嫌犯或新案子会先带着旧档案弹出来。
         raw_phase = (delta.get('wantedPhase') or {}).get('state') or \
             (self.status.get('wantedPhase') or {}).get('state') or ''
         if self.phase == 'heat' and raw_phase and not raw_phase.startswith('heat'):
-            if self.status.get('deployments'):
-                self.status.pop('deployments', None)
+            self.status.clear()
         for k, v in delta.items():
             if k not in ('clear', 'deployment', 'identity', 'clothing'):
                 if k == 'majorEvent':
