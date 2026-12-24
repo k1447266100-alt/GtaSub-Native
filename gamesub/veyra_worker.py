@@ -860,6 +860,8 @@ def _serve_native_probe(fd, language='zh-Hans'):
             if police_catalog is not None:
                 for item in starts:
                     try:
+                        before_status = dict(police_state.status or {})
+                        before_phase = getattr(police_state, 'phase', '')
                         result = update_from_audio_id(
                             police_catalog, police_state, item['audio_id'], confirmed=True,
                             timestamp=now_us / 1_000_000.0, occurrence=item['occurrence'])
@@ -868,6 +870,16 @@ def _serve_native_probe(fd, language='zh-Hans'):
                     if result.get('report') is None:
                         continue
                     status = result['status']
+                    # 非空间化调度语音只有“旧描述/旁观者描述”而没有活跃警情时，不能让它激活警情卡。
+                    if item.get('dispatch') and not any(
+                            status.get(k) for k in ('deployments', 'wantedPhase', 'location', 'majorEvent', 'threat')):
+                        police_state.status.clear()
+                        police_state.status.update(before_status)
+                        try:
+                            police_state.phase = before_phase
+                        except Exception:
+                            pass
+                        continue
                     pkey = json.dumps(status, sort_keys=True, separators=(',', ':'))
                     if pkey != prev_police_key:
                         prev_police_key = pkey

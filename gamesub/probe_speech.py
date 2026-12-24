@@ -585,7 +585,8 @@ class ProbeSpeech:
         if kind in POLICE_KINDS:
             self._police_starts.append(dict(
                 audio_id=audio_id, kind=kind, start=start,
-                occurrence='lookup:%08x:%d' % (addr, int(start * 1000))))
+                occurrence='lookup:%08x:%d' % (addr, int(start * 1000)),
+                dispatch=True))
 
     def _radio_metadata(self):
         if self._radio_meta is not None:
@@ -896,7 +897,8 @@ class ProbeSpeech:
         if kind in POLICE_KINDS and audio_id:
             self._police_starts.append(dict(
                 audio_id=audio_id, kind=kind, start=start,
-                occurrence='speech:%d:%s' % (seq, audio_id)))
+                occurrence='speech:%d:%s' % (seq, audio_id),
+                dispatch=(dist is None)))
 
     def take_police_starts(self):
         """取出自上次调用以来新确认播放的警用语音，供警用卡片状态机消费。"""
