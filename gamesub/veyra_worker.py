@@ -860,8 +860,6 @@ def _serve_native_probe(fd, language='zh-Hans'):
             if police_catalog is not None:
                 for item in starts:
                     try:
-                        before_status = dict(police_state.status or {})
-                        before_phase = getattr(police_state, 'phase', '')
                         result = update_from_audio_id(
                             police_catalog, police_state, item['audio_id'], confirmed=True,
                             timestamp=now_us / 1_000_000.0, occurrence=item['occurrence'])
@@ -870,31 +868,13 @@ def _serve_native_probe(fd, language='zh-Hans'):
                     if result.get('report') is None:
                         continue
                     status = result['status']
-                    # 非空间化调度语音只有“旧描述/旁观者描述”而没有活跃警情时，不能让它激活警情卡。
-                    if item.get('dispatch') and not any(
-                            status.get(k) for k in ('deployments', 'wantedPhase', 'location', 'majorEvent', 'threat')):
-                        police_state.status.clear()
-                        police_state.status.update(before_status)
-                        try:
-                            police_state.phase = before_phase
-                        except Exception:
-                            pass
-                        continue
                     pkey = json.dumps(status, sort_keys=True, separators=(',', ':'))
                     if pkey != prev_police_key:
                         prev_police_key = pkey
                         _write('police', epoch=1, offset_ms=0, npc_mode='precision',
                                npc_mode_revision=0, status=status, reason='update')
-            # 警情卡没有任何单位/报告时，不把孤立的调度回执单独挂成字幕（避免没听到的警频声却出字）。
-            if police_catalog is not None and police_state is not None:
-                st = police_state.status or {}
-                if not st.get('deployments') and not st.get('lastReport'):
-                    caps = [c for c in caps if c.get('source_kind') != 'police']
-                elif not any(st.get(k) for k in ('deployments', 'wantedPhase', 'location', 'majorEvent', 'threat')):
-                    # 只剩旧的 lastReport、现场没有出警/追捕等活跃警情时，玩家听不到非空间化调度频道；
-                    # 这时只保留附近警员真正说出来的空间化语音，不显示孤立调度字幕。
-                    caps = [c for c in caps
-                            if not (c.get('source_kind') == 'police' and c.get('dispatch'))]
+            # 警用调度字幕只认 AudioProbe 已确认出声的 play 事件（probe_speech 已过滤纯应答）。
+            # 不要再按 police_state 有没有部署/威胁等字段二次过滤，否则“各单位注意”、嫌犯描述等开头几句会被吞掉。
             if caps:
                 main = max(caps, key=lambda c: int(c.get('priority', 0)))
                 chans = []
