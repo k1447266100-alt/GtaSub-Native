@@ -11925,9 +11925,9 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
         float rollPrev = Rup * ((float)Math.Sin(phiP) - (float)Math.Sin(-dphi));
         float rollMain = Rdn * (float)Math.Sin(phiC);
         float rollNext = Rdn * ((float)Math.Sin(phiN) - (float)Math.Sin(dphi));
-        // 严格保持 1:1 正常字面比例（不再用 cos(phi) 纵向压扁/横向拉伸汉字），仅保留平滑位置滚轮与明暗/字号层级。
-        float ysPrev = 1f;
-        float ysNext = 1f;
+        // 上下句沿竖直鼓轮转离正面：按 cos(弧角) 纵向变矮（当前句在正面保持原高）
+        float ysPrev = Math.Abs((float)Math.Cos(phiP));
+        float ysNext = Math.Abs((float)Math.Cos(phiN));
 
         // 上句 → 当前句 → 下句
         // 注意：上/下句在 softPass 那一遍画（先画上下句、当前句压在上面），
@@ -11979,7 +11979,7 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             float phi2 = phiP - dphi;
             float roll2 = Rup * ((float)Math.Sin(phi2) - (float)Math.Sin(-dphi));
             float py2 = curTop - (hZh + GapPx) + roll2;
-            float ys2 = 1f;
+            float ys2 = Math.Abs((float)Math.Cos(phi2));
             int a2 = (int)(nbColor.A * (1f - pAnim));
             if (a2 > 4)
             {
@@ -12868,52 +12868,8 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
                 List<RectangleF> rects, List<Color> cols, float arcPct, int dir, float yScale = 1f)
     {
         if (rowH <= 0 || rowW <= 0) return;
-        float amt = Math.Min(1f, Math.Max(0f, arcPct / 100f));
-        if (amt <= 0.001f)
-        {
-            RowR(g, go, text, sizePx, FontStyle.Regular, c, y, rowH, rowW, right, rects, cols, 1f, 1f, 0.62f);
-            return;
-        }
-        rowCalls++;
-        if (text == null || text.Length == 0) return;
-        float sz = sizePx;
-        string tt = Fit(g, ref sz, text, rowW, FontStyle.Regular);
-        if (tt.Length == 0) return;
-        float ring = Style.EnRing(Style.EnOutMusic, Style.OutMusic) * 0.62f;
-        Font f = GetFont(sz, FontStyle.Regular);
-        float hh = f.GetHeight(g);
-        float tw = Math.Min(rowW, g.MeasureString(tt, f, PointF.Empty, StringFormat.GenericTypographic).Width);
-        if (tw <= 1f || hh <= 1f) return;
-
-        string key = tt + "|" + ((int)Math.Round(sz * 4f)) + "|" + ((int)Math.Round(ring * 10f))
-            + "|" + ((int)Math.Round(amt * 100f)) + "|" + dir + "|" + ((int)Math.Round(rowW))
-            + "|" + ((int)Math.Round(g.DpiY));
-        ArcMask am = null;
-        lock (arcMaskLock) { arcMaskCache.TryGetValue(key, out am); }
-        if (am == null)
-        {
-            am = BuildArcMask(g, tt, f, sz, hh, tw, ring, amt, dir);
-            if (am == null) return;
-            lock (arcMaskLock)
-            {
-                if (arcMaskBytes + am.Bytes > ArcMaskBudget || arcMaskCache.Count >= 48)
-                {
-                    arcMaskCache.Clear();
-                    arcMaskBytes = 0;
-                }
-                arcMaskCache[key] = am;
-                arcMaskBytes += am.Bytes;
-            }
-        }
-        float x = alignRight ? right - tw : alignLeft;
-        float by = y + (rowH - hh) / 2f;
-        int dx = (int)Math.Round(x + am.X0), dy = (int)Math.Round(by + am.Y0);
-        if (c.A > 0)
-        {
-            DrawArcMask(g, am, dx, dy, c);
-        }
-        rects.Add(new RectangleF(dx, dy, am.W, am.H));
-        cols.Add(c);
+        // 上下句沿竖直鼓轮：不横向弯字，只按调用方给的 cos(弧角) 纵向变矮
+        RowR(g, go, text, sizePx, FontStyle.Regular, c, y, rowH, rowW, right, rects, cols, 1f, yScale, 0.62f);
     }
     // 行缓存：同一行文字（含描边）只画一次，之后整块贴图。
     // 之前每次 Render 都要对每行做 8 次 DrawString 描边，滚动/换句时每帧重来，4K 字号下每帧要十几毫秒
@@ -13102,9 +13058,20 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
             float x = alignRight ? right - tw : alignLeft;
             float by = y + (rowH - hh) / 2f;
             int ix = (int)Math.Round(x - pad), iy = (int)Math.Round(by - pad);
-            // 严格 1:1 像素贴图：绝不做纵向压扁或横向拉伸
-            g.DrawImage(pair[0], ix, iy, pair[0].Width, pair[0].Height);
-            rects.Add(new RectangleF(x, by, tw + 1, hh));
+            if (Math.Abs(yScale - 1f) < 0.002f)
+            {
+                // 1:1 像素贴图（当前句/直排时）
+                g.DrawImage(pair[0], ix, iy, pair[0].Width, pair[0].Height);
+                rects.Add(new RectangleF(x, by, tw + 1, hh));
+            }
+            else
+            {
+                // 上下句纵向变矮：以原行中心为轴只压高度，宽度保持 1:1
+                float dh = pair[0].Height * yScale;
+                float dby = by - pad + (pair[0].Height - dh) / 2f;
+                g.DrawImage(pair[0], new RectangleF(x - pad, dby, pair[0].Width, dh));
+                rects.Add(new RectangleF(x, by + hh * (1f - yScale) / 2f, tw + 1, hh * yScale));
+            }
             cols.Add(c);
         }
     }
