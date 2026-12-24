@@ -232,6 +232,10 @@ class ProbeSpeech:
         except Exception:
             self.cat = None
         self._bank_size_map = {}
+        # 纯警用 AWC 的 bank 没有 voice -> bank 映射（voices 表只收了带 kind0 的 bank）。
+        # 这些 bank 的台词只能按 stream hash 回查，首次需要时再枚举 bank 列表。
+        self._police_bank_list = None
+        self._police_voice_bank = {}
         if self.cat is not None:
             try:
                 off = self.cat.banks_off
@@ -380,6 +384,72 @@ class ProbeSpeech:
         except sqlite3.Error:
             return []
         return [(float(a), float(b), zh or '', src or '') for a, b, src, zh in rows]
+
+    def _pure_police_banks(self):
+        """枚举未被 voices 表收录的纯警用 bank（首个槽位为 kind 1/4/5）。
+        与 voices 表任一映射无关，只用于 catalog_speech 找不到 voice 时的最后兜底；
+        因此不会改变正常语音路径。"""
+        cached = self._police_bank_list
+        if cached is not None:
+            return cached
+        out = []
+        cat = self.cat
+        if cat is not None:
+            try:
+                mapped = set()
+                for i in range(cat.voices_n):
+                    e = cat.entry(cat.voices_off, i)
+                    if e and e[1] < cat.banks_n:
+                        mapped.add(e[1])
+                seen = set()
+                for group in self._bank_size_map.values():
+                    for bi in group:
+                        if bi in seen:
+                            continue
+                        seen.add(bi)
+                        b = cat.bank(bi)
+                        cnt, base = b[0], b[7]
+                        if cnt <= 0 or base + cnt > cat.slots_n:
+                            continue
+                        first = cat.entry(cat.slots_off, base)[1]
+                        rec = cat.read(first) if first != 0xffffffff else None
+                        if rec and rec[0] in (1, 4, 5):
+                            out.append((bi, bi not in mapped, cnt, base))
+            except Exception:
+                out = []
+        self._police_bank_list = out
+        return out
+
+    def _pure_police_fallback(self, voice, stream):
+        """voice 不在 catalog.voices 表时，按 stream hash 在纯警用 bank 中找台词。
+        同一句台词可能同时存在于多个版本 bank（例如 585/586），优先复用这个 voice
+        最近命中的 bank，否则选未映射 bank 中编号最小的一条，保证同一句稳定不跳变。"""
+        cat = self.cat
+        if cat is None:
+            return None
+        cands = []
+        try:
+            for bi, unmapped, cnt, base in self._pure_police_banks():
+                slot = cat.lookup(cat.slots_off + 8 * base, cnt, stream & STREAM_MASK, STREAM_MASK)
+                if not slot or slot[1] == 0xffffffff:
+                    continue
+                rec = cat.read(slot[1])
+                if not rec or rec[0] not in (1, 4, 5) or not rec[1]:
+                    continue
+                cues = [(a / 1000.0, b / 1000.0, zh or '', orig or '')
+                        for a, b, zh, orig in rec[1] if (zh or orig)]
+                if cues:
+                    cands.append((bi, unmapped, slot[1], rec[0], cues))
+        except Exception:
+            return None
+        if not cands:
+            return None
+        want = self._police_voice_bank.get(voice)
+        chosen = next((c for c in cands if c[0] == want), None)
+        if chosen is None:
+            chosen = min(cands, key=lambda c: (not c[1], c[0]))
+        self._police_voice_bank[voice] = chosen[0]
+        return chosen[2], chosen[3], chosen[4]
 
     def _placeholder_fallback(self, voice, stream):
         """路人贴身反应短句（如撞到人时的 Hey!/Whoa!）在 catalog 里当前 voice 的槽位是占位符
@@ -1018,6 +1088,11 @@ class ProbeSpeech:
         cues = []
         audio_id = None
         bark = False
+        if addr is None:
+            # 纯警用 bank 没有 voice->bank 映射：按 stream hash 找到同一句的警用台词
+            pure = self._pure_police_fallback(voice, stream) if self.cat is not None else None
+            if pure is not None:
+                addr, kind, cues = pure
         if addr is None:
             # 当前 voice 的 bank 对这个 stream 只有占位槽：按同 stream 的已有译文当路人反应短句显示
             fb = self._placeholder_fallback(voice, stream)
