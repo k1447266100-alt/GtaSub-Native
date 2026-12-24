@@ -14377,11 +14377,30 @@ class SettingsForm : Form
         SyncColorButtons();
         UpdateHookHint();
         Shown += (s2, e) => SyncFromStyle();
-        // 全屏游戏会周期性抢 TopMost，设置窗开着时反复把自身顶回最前
-        var keep = new System.Windows.Forms.Timer { Interval = 600 };
+        // 全屏游戏会周期性抢 TopMost；游戏启动加载时还会把前台/鼠标捕获抢走，
+        // 导致设置窗虽然置顶显示，但三角按钮的点击被游戏吞掉。设置窗开着且鼠标在窗上时，
+        // 把前台也一起抢回来（只抢回前台，不主动切走用户别的窗口）。
+        var keep = new System.Windows.Forms.Timer { Interval = 200 };
         keep.Tick += (s2, e) =>
         {
             if (!IsHandleCreated || !Visible) return;
+            IntPtr fg = Win32.GetForegroundWindow();
+            uint fgPid = 0;
+            if (fg != IntPtr.Zero) Win32.GetWindowThreadProcessId(fg, out fgPid);
+            uint me = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+            bool onMe = fg == Handle || fgPid == me;
+            bool hover = RectangleToScreen(ClientRectangle).Contains(System.Windows.Forms.Cursor.Position);
+            if (!onMe && hover)
+            {
+                // 去掉 SWP_NOACTIVATE 让它成为前台窗口，游戏那边的鼠标捕获会随之释放
+                Win32.SetWindowPos(Handle, Win32.HWND_TOPMOST, 0, 0, 0, 0,
+                    Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_SHOWWINDOW);
+                Win32.ShowWindow(Handle, 5);
+                Activate();
+                Win32.SetForegroundWindow(Handle);
+                Hud.Log("[设置] 鼠标在设置窗上但前台不是设置窗，已抢回前台 fgPid=" + fgPid);
+                return;
+            }
             Win32.SetWindowPos(Handle, Win32.HWND_TOPMOST, 0, 0, 0, 0,
                 Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE | Win32.SWP_SHOWWINDOW);
         };

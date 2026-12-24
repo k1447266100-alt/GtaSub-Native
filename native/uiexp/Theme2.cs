@@ -1436,8 +1436,12 @@ static class Theme2
             if (e.Button == MouseButtons.Left)
             {
                 int h = Hit(e);
-                if (h == 1) Step(1);
-                else if (h == 2) Step(-1);
+                if (h == 1 || h == 2)
+                {
+                    decimal oldV = host.Value;
+                    Step(h == 1 ? 1 : -1);
+                    try { if (oldV != host.Value) Hud.Log("[数字框] 三角点击 " + oldV + "->" + host.Value); } catch { }
+                }
                 else BeginEdit();
             }
             base.OnMouseDown(e);
