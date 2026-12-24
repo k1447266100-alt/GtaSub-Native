@@ -105,6 +105,9 @@ def focus_in_cone(hx, hy, aim):
 SPEECH_SCAN_INTERVAL = 0.12
 # 按住聚焦期间只临时加快到约 8Hz，让方位过滤跟得上准星转动；松开立即恢复 0.4s 空闲节奏。
 FOCUS_SCAN_INTERVAL = 0.12
+# AudioProbe 语音事件要连续确认约 160ms 才落盘；电台主持人时间轴从事件出现时起算，
+# 需要把这 160ms 确认延迟补回，否则主持人字幕会整段晚于声音。
+RADIO_HOOK_CONFIRM_SEC = 0.16
 # 所有说话人（不限于聚焦目标）字幕该消失时，若被打断/突然停话，额外在屏幕上多停留这么久再清掉。
 CAPTION_END_HOLD_SEC = 0.3
 # 新对话如果从短句开头，先不显示；等同一组出现正常完整句再开始显示。
@@ -135,13 +138,27 @@ def is_short_line(text):
 # catalog Category: NPC=0 OFFICER=1 CENTRAL=2 HELI=3 AVIATION=4 OFFICER_RADIO=5
 POLICE_KINDS = {1, 2, 3, 4, 5}
 ROLE_BY_KIND = {1: 'officer', 5: 'officer', 2: 'dispatcher', 3: 'air_dispatch', 4: 'air_dispatch'}
-# 警频纯应答/回执短句（“收到，…”“好，去巡逻了”“Copy, …”）不出字幕
-POLICE_ACK_RE = re.compile(r'^\s*(?:收到|明白|了解|好的?|行[，,\s]|可以[，,\s]|没问题|copy\b|roger\b|received\b|10-4\b|okay\b|ok\b)', re.I)
+# 警频纯应答/回执短句（整句只说“收到/明白/好的/Copy that”这类）不出字幕；
+# 必须整句都是回执才算，带后续内容的（“收到，正在前往现场”）照常出字幕。
+_ACK_TOKEN = (
+    r'(?:收到了?|明白了?|了解了?|知道了?|好的?|好嘞|行(?:吧|了)?|可以|没问题|嗯+|哦+'
+    r'|okay|ok|copy(?:\s+that)?|roger(?:\s+that)?|received|acknowledged|affirmative'
+    r'|ten[-\s]?four|10[-\s]?4|got\s+it|understood|i\s+copy|all\s+right|alright|sure|yeah|yes|yep)'
+)
+POLICE_ACK_RE = re.compile(
+    r'^\s*(?:' + _ACK_TOKEN + r'[\s，,。.！!、…~～]*)+$', re.I)
 
 def is_police_ack(cues):
     zh = ' '.join((c[2] or '').strip() for c in cues if len(c) > 2 and c[2])
     en = ' '.join((c[3] or c[2] or '').strip() for c in cues if len(c) > 3 and (c[3] or c[2]))
-    return bool((zh and POLICE_ACK_RE.match(zh)) or (en and POLICE_ACK_RE.match(en)))
+    if not zh and not en:
+        return False
+    # 中英两边都得是纯回执才过滤；任意一边还有实际内容就放行。
+    if zh and not POLICE_ACK_RE.match(zh):
+        return False
+    if en and not POLICE_ACK_RE.match(en):
+        return False
+    return True
 
 
 def audio_context(value):
@@ -678,8 +695,22 @@ class ProbeSpeech:
         except (TypeError, ValueError):
             voice = 0
         now = time.perf_counter()
-        entry = dict(audio_id=audio_id, cues=cues, start=now, voice='%08x' % voice, st=st_name,
-                     names=list(names))
+        # 同一段主持人音频在句间停顿超过探针 700ms 重复间隔时，语音钩子会把同一个流
+        # 再上报一次。不能把它当成新一段从 0 开始计时，否则停顿多久，后面的字幕就整体慢多久。
+        for evs in (self._radio_events, self._radio_pending):
+            for ev in reversed(evs):
+                if ev.get('audio_id') != audio_id:
+                    continue
+                ev_cues = ev.get('cues') or []
+                ev_end = ev_cues[-1][1] if ev_cues else 0.0
+                if now - ev['start'] <= ev_end + 0.5:
+                    if st_name:
+                        ev['st'] = st_name
+                    if names:
+                        ev['names'] = list(names)
+                    return True
+        entry = dict(audio_id=audio_id, cues=cues, start=now - RADIO_HOOK_CONFIRM_SEC,
+                     voice='%08x' % voice, st=st_name, names=list(names))
         if not st_name or (names and st_name not in names):
             # 调台瞬间 state 里的 ns 还停留在旧台/尚未就绪：先挂起，等新台名同步后再确认，
             # 只有真的切到该台词所属台才放行，避免把别台串进来。
