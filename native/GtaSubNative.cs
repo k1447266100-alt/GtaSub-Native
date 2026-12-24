@@ -11097,7 +11097,8 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
         {
             var rects = new List<RectangleF>();
             var cols = new List<Color>();
-            forceGdi = animating;   // 滚动/换句期间走 GDI+，静止交给 D2D
+            // 弧度开启时上下句走 GDI+ 贴图（D2D 路径只认直排 dtxt，会把弧线丢掉）
+            forceGdi = animating || Style.MusicArc > 0;   // 滚动/换句期间走 GDI+，静止交给 D2D
             bool d2dOk = UseD2DLyric && !forceGdi;
             if (d2dOk)
             {
@@ -12645,96 +12646,274 @@ int lastK = -1; MusicCue lastHeld, lastPrev, lastPrev2, lastNext;   // 上一帧
         }
     }
 
+    // ── 歌词弧度：真正的逐字圆弧（清晰样式） ──
+    // 每个字沿一条大圆弧排布：横向位置/字距与直排完全一致（保证左对齐和宽度不乱跳），
+    // 只按圆弧切线旋转字形、并让行两端朝当前句方向轻微下沉/上浮（上句 ∩、下句 ∪，包住中间那句）。
+    // 字形不做纵向压扁/横向拉伸，保持 1:1 比例；描边/阴影与 RowR 同源，只是按遮罩缓存一次，
+    // 之后换颜色（换句动画里颜色每帧在变）只做颜色矩阵上色，不会每帧重建弧线位图。
+    sealed class ArcMask
+    {
+        public byte[] FillA, HaloA;   // 字形覆盖度 / 描边+投影覆盖度（只存 alpha，颜色每帧现上）
+        public float X0, Y0;
+        public int W, H;
+        public long Bytes;
+    }
+    static readonly Dictionary<string, ArcMask> arcMaskCache = new Dictionary<string, ArcMask>();
+    static readonly object arcMaskLock = new object();
+    static long arcMaskBytes;
+    const long ArcMaskBudget = 24L * 1024 * 1024;
+    Bitmap arcScratch;
+
+    unsafe void DrawArcMask(Graphics g, ArcMask am, int dx, int dy, Color c)
+    {
+        if (am == null || c.A <= 0) return;
+        if (arcScratch == null || arcScratch.Width != am.W || arcScratch.Height != am.H)
+        {
+            if (arcScratch != null) { try { arcScratch.Dispose(); } catch { } }
+            arcScratch = new Bitmap(am.W, am.H, PixelFormat.Format32bppPArgb);
+        }
+        var rect = new Rectangle(0, 0, am.W, am.H);
+        var bd = arcScratch.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppPArgb);
+        try
+        {
+            int cA = c.A;
+            fixed (byte* pf = am.FillA)
+            fixed (byte* ph = am.HaloA)
+            {
+                byte* scan = (byte*)bd.Scan0;
+                int w = am.W, h = am.H, stride = bd.Stride;
+                for (int y = 0; y < h; y++)
+                {
+                    byte* d = scan + (long)y * stride;
+                    int o = y * w;
+                    for (int x = 0; x < w; x++, o++, d += 4)
+                    {
+                        int fa = pf[o] * cA / 255;
+                        int ha = ph[o] * cA / 255;
+                        if (fa == 0 && ha == 0) { d[0] = d[1] = d[2] = d[3] = 0; continue; }
+                        int he = ha * (255 - fa) / 255;   // halo 在 fill 覆盖之后剩下的可见部分
+                        // 预乘 ARGB：fill 盖在 halo 上（halo 基色 10,12,16 近似暗色描边/投影）
+                        d[0] = (byte)((c.B * fa + 16 * he) / 255);
+                        d[1] = (byte)((c.G * fa + 12 * he) / 255);
+                        d[2] = (byte)((c.R * fa + 10 * he) / 255);
+                        d[3] = (byte)(fa + he);
+                    }
+                }
+            }
+        }
+        finally { arcScratch.UnlockBits(bd); }
+        g.DrawImage(arcScratch, dx, dy, am.W, am.H);
+    }
+
+    static unsafe byte[] ExtractAlpha(Bitmap b)
+    {
+        int w = b.Width, h = b.Height;
+        var arr = new byte[w * h];
+        var bd = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            fixed (byte* pa = arr)
+            {
+                byte* scan = (byte*)bd.Scan0;
+                int stride = bd.Stride;
+                for (int y = 0; y < h; y++)
+                {
+                    byte* p = scan + (long)y * stride;
+                    int o = y * w;
+                    for (int x = 0; x < w; x++, p += 4)
+                        pa[o + x] = p[3];
+                }
+            }
+        }
+        finally { b.UnlockBits(bd); }
+        return arr;
+    }
+
+    ArcMask BuildArcMask(Graphics g, string tt, Font f, float sz, float hh, float tw, float ring, float amt, int dir)
+    {
+        // 弧度：默认 41% 档两端切线约 7.7°（长句两端下沉约 20px），拉满约 12°；
+        // 用 sqrt 曲线让常用区间手感线性，同时避免 100% 时上下句两端压到中间句上。
+        float maxTheta = (float)(Math.Sqrt(amt) * 12f * Math.PI / 180.0);
+        float sinT = (float)Math.Sin(maxTheta);
+        float half = Math.Max(1f, tw * 0.5f);
+        float rad = half / Math.Max(0.0001f, sinT);
+
+        using (var path = new GraphicsPath(FillMode.Winding))
+        using (var sf = (StringFormat)StringFormat.GenericTypographic.Clone())
+        {
+            sf.Alignment = StringAlignment.Near;
+            sf.LineAlignment = StringAlignment.Center;
+            sf.FormatFlags = (sf.FormatFlags | StringFormatFlags.NoWrap | StringFormatFlags.NoClip) & ~StringFormatFlags.LineLimit;
+            var te = StringInfo.GetTextElementEnumerator(tt);
+            int idx = 0;
+            float prevAdv = 0f;
+            while (te.MoveNext())
+            {
+                string el = te.GetTextElement();
+                int nextIdx = idx + el.Length;
+                float advNext = nextIdx >= tt.Length ? tw
+                    : g.MeasureString(tt.Substring(0, nextIdx), f, PointF.Empty, sf).Width;
+                if (advNext > tw) advNext = tw;
+                if (advNext < prevAdv) advNext = prevAdv;
+                float cw = Math.Max(1f, advNext - prevAdv);
+                float ccx = prevAdv + cw * 0.5f;
+                float dxn = (ccx - half) / half;
+                if (dxn < -1f) dxn = -1f; else if (dxn > 1f) dxn = 1f;
+                float phi = (float)Math.Asin(dxn * sinT);
+                float dy = dir * rad * (1f - (float)Math.Cos(phi));
+                float deg = dir * phi * 180f / (float)Math.PI;
+                using (var gp = new GraphicsPath())
+                {
+                    gp.AddString(el, f.FontFamily, (int)f.Style, f.Size,
+                        new RectangleF(prevAdv, 0f, cw + 4f, hh), sf);
+                    if (gp.PointCount > 0)
+                    {
+                        using (var m = new Matrix())
+                        {
+                            m.Translate(ccx, hh * 0.5f + dy);
+                            m.Rotate(deg);
+                            m.Translate(-ccx, -hh * 0.5f);
+                            gp.Transform(m);
+                        }
+                        path.AddPath(gp, false);
+                    }
+                }
+                prevAdv = advNext;
+                idx = nextIdx;
+            }
+            if (path.PointCount == 0) return null;
+
+            float outerW = ring > 0f ? Math.Max(1.2f, Math.Min(1.5f, f.Size * 0.042f)) * ring : 0f;
+            float penW = Math.Min(f.Size * 0.24f, outerW * 2f);
+            float shDy = Math.Max(1.2f, f.Size * 0.05f);
+            RectangleF pb = path.GetBounds();
+            int pad = (int)Math.Ceiling(Hud.CrispOutlinePad(Math.Max(1f, sz), ring)) + 2;
+            int bw = Math.Max(8, (int)Math.Ceiling(pb.Width) + pad * 2 + 2);
+            int bh = Math.Max(8, (int)Math.Ceiling(pb.Height) + pad * 2 + 2);
+            var fill = new Bitmap(bw, bh, PixelFormat.Format32bppArgb);
+            var halo = new Bitmap(bw, bh, PixelFormat.Format32bppArgb);
+            float tx = -pb.Left + pad, ty = -pb.Top + pad;
+            try
+            {
+                using (var gf = Graphics.FromImage(fill))
+                {
+                    gf.Clear(Color.Transparent);
+                    Hud.SetupQuality(gf);
+                    var st = gf.Save();
+                    gf.TranslateTransform(tx, ty);
+                    using (var br = new SolidBrush(Color.White))
+                        gf.FillPath(br, path);
+                    gf.Restore(st);
+                }
+                using (var gh = Graphics.FromImage(halo))
+                {
+                    gh.Clear(Color.Transparent);
+                    Hud.SetupQuality(gh);
+                    var st = gh.Save();
+                    gh.TranslateTransform(tx, ty);
+                    // 投影（白形状，只留 alpha 覆盖率）
+                    int sa = (int)Math.Round(255f * 0.28f);
+                    if (sa > 2 && shDy > 0.1f)
+                    {
+                        var sst = gh.Save();
+                        gh.TranslateTransform(0f, shDy);
+                        Color shC = Color.FromArgb(sa, 255, 255, 255);
+                        if (penW > 0.4f)
+                        {
+                            using (var sp = new Pen(Color.FromArgb(Math.Max(1, sa * 3 / 4), 255, 255, 255), penW * 0.9f))
+                            {
+                                sp.LineJoin = LineJoin.Round;
+                                sp.StartCap = LineCap.Round;
+                                sp.EndCap = LineCap.Round;
+                                gh.DrawPath(sp, path);
+                            }
+                        }
+                        using (var sb = new SolidBrush(shC))
+                            gh.FillPath(sb, path);
+                        gh.Restore(sst);
+                    }
+                    // 外描边（相邻句 0.62 档，沿用 RowR 的 140 alpha）
+                    if (penW > 0.2f)
+                    {
+                        using (var pen = new Pen(Color.FromArgb(140, 255, 255, 255), penW))
+                        {
+                            pen.LineJoin = LineJoin.Round;
+                            pen.StartCap = LineCap.Round;
+                            pen.EndCap = LineCap.Round;
+                            gh.DrawPath(pen, path);
+                        }
+                    }
+                    gh.Restore(st);
+                }
+                byte[] fillA = ExtractAlpha(fill);
+                byte[] haloA = ExtractAlpha(halo);
+                return new ArcMask
+                {
+                    FillA = fillA, HaloA = haloA,
+                    X0 = pb.Left - pad, Y0 = pb.Top - pad,
+                    W = bw, H = bh,
+                    Bytes = (long)bw * bh * 2L
+                };
+            }
+            finally
+            {
+                try { fill.Dispose(); } catch { }
+                try { halo.Dispose(); } catch { }
+            }
+        }
+    }
+
     void ArcRow(Graphics g, Graphics go, string text, float sizePx, Color c,
                 float y, float rowH, float rowW, float right,
                 List<RectangleF> rects, List<Color> cols, float arcPct, int dir, float yScale = 1f)
     {
         if (rowH <= 0 || rowW <= 0) return;
-        // 滚轮只做上下：行内不再左右弯，严格保持 1:1 正常字面比例
-        RowR(g, go, text, sizePx, FontStyle.Regular, c, y, rowH, rowW, right, rects, cols, 1f, 1f, 0.62f);
-        return;
+        float amt = Math.Min(1f, Math.Max(0f, arcPct / 100f));
+        if (amt <= 0.001f)
+        {
+            RowR(g, go, text, sizePx, FontStyle.Regular, c, y, rowH, rowW, right, rects, cols, 1f, 1f, 0.62f);
+            return;
+        }
+        rowCalls++;
+        if (text == null || text.Length == 0) return;
         float sz = sizePx;
         string tt = Fit(g, ref sz, text, rowW, FontStyle.Regular);
         if (tt.Length == 0) return;
+        float ring = Style.EnRing(Style.EnOutMusic, Style.OutMusic) * 0.62f;
+        Font f = GetFont(sz, FontStyle.Regular);
+        float hh = f.GetHeight(g);
+        float tw = Math.Min(rowW, g.MeasureString(tt, f, PointF.Empty, StringFormat.GenericTypographic).Width);
+        if (tw <= 1f || hh <= 1f) return;
 
-        float arcTw;
-        using (var fm = new Font("Microsoft YaHei UI", sz, FontStyle.Regular, GraphicsUnit.Pixel))
-            arcTw = Math.Min(rowW, g.MeasureString(tt, fm).Width);
-        bool isPrev = dir > 0;
-        string key = tt + "|" + ((int)sz) + "|" + ((int)(arcPct * 10)) + "|" + dir + "|" + ((int)rowW);
-        Bitmap bmp;
-        float hh;
-        lock (arcLock)
+        string key = tt + "|" + ((int)Math.Round(sz * 4f)) + "|" + ((int)Math.Round(ring * 10f))
+            + "|" + ((int)Math.Round(amt * 100f)) + "|" + dir + "|" + ((int)Math.Round(rowW))
+            + "|" + ((int)Math.Round(g.DpiY));
+        ArcMask am = null;
+        lock (arcMaskLock) { arcMaskCache.TryGetValue(key, out am); }
+        if (am == null)
         {
-            bmp = isPrev ? arcBmpA : arcBmpB;
-            if (bmp == null || key != (isPrev ? arcKeyA : arcKeyB) || bmp.Width < 4)
+            am = BuildArcMask(g, tt, f, sz, hh, tw, ring, amt, dir);
+            if (am == null) return;
+            lock (arcMaskLock)
             {
-                using (var f2 = new Font("Microsoft YaHei UI", sz, FontStyle.Regular, GraphicsUnit.Pixel))
+                if (arcMaskBytes + am.Bytes > ArcMaskBudget || arcMaskCache.Count >= 48)
                 {
-                    float hh0 = f2.GetHeight(g);
-                    float total0 = g.MeasureString(tt, f2).Width;
-                    // 真圆弧（炉石匹配转盘那种滚筒）：整行贴在一个圆上，每字切角 = asin(dx*sinθ)，下沉 = R(1-cos)
-                    float thetaMax = (float)(arcPct / 100.0 * 10.0 * Math.PI / 180.0);   // 行内只留轻微倾斜，主弧感交给三行位置
-                    float sinT = (float)Math.Sin(thetaMax);
-                    float tw0m = Math.Min(rowW, total0);
-                    float half0m = Math.Max(1f, tw0m / 2f);
-                    float rad0 = half0m / Math.Max(0.001f, sinT);
-                    float maxDrop = rad0 * (1f - (float)Math.Sqrt(Math.Max(0f, 1f - sinT * sinT)));
-                    int bw = (int)Math.Ceiling(tw0m + maxDrop * 1.2f + hh0 * sinT + 10f);
-                    int bh = (int)Math.Ceiling(hh0 + maxDrop * 2f + 8f);
-                    var nb = new Bitmap(Math.Max(8, bw), Math.Max(8, bh), PixelFormat.Format32bppArgb);
-                    using (var ng = Graphics.FromImage(nb))
-                    {
-                        ng.SmoothingMode = SmoothingMode.AntiAlias;
-                        ng.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                        using (var b2 = new SolidBrush(Color.White))
-                        using (var sf2 = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
-                        {
-                            float tw0 = Math.Min(rowW, total0);
-                            float half0 = Math.Max(1f, tw0 / 2f);
-                            float cx0 = tw0 / 2f;
-                            float cur0 = 0;
-                            for (int i = 0; i < tt.Length; i++)
-                            {
-                                string ch = tt.Substring(i, 1);
-                                float cw = g.MeasureString(ch, f2).Width;
-                                float ccx = cur0 + cw / 2f;
-                                float dx = (ccx - cx0) / half0;
-                                if (dx < -1f) dx = -1f; else if (dx > 1f) dx = 1f;
-                                float angR = (float)Math.Asin(dx * sinT);
-                                float deg = angR * 180f / (float)Math.PI;
-                                float dy = dir * rad0 * (1f - (float)Math.Cos(angR));
-                                var st = ng.Save();
-                                ng.TranslateTransform(ccx + hh0 * sinT + 5f, bh / 2f + dy);
-                                ng.RotateTransform(deg);
-                                ng.DrawString(ch, f2, b2, new RectangleF(-cw / 2f, -hh0 / 2f, cw + 2f, hh0), sf2);
-                                ng.Restore(st);
-                                cur0 += cw;
-                            }
-                        }
-                    }
-                    if (isPrev) { if (arcBmpA != null) arcBmpA.Dispose(); arcBmpA = nb; arcKeyA = key; }
-                    else { if (arcBmpB != null) arcBmpB.Dispose(); arcBmpB = nb; arcKeyB = key; }
-                    bmp = nb;
+                    arcMaskCache.Clear();
+                    arcMaskBytes = 0;
                 }
+                arcMaskCache[key] = am;
+                arcMaskBytes += am.Bytes;
             }
-            hh = bmp.Height;
-            // 轮盘：中间行最前，上下句等比缩小并向中间靠（弧线上的上下刻度）
-            float rollF = Math.Min(1f, Math.Max(0f, arcPct / 100f));
-            float sc = 1f - 0.18f * rollF;
-            float offX = 0f;   // 鼓面投影不做水平位移，只做远近缩放
-            int bx = (int)Math.Round(alignRight ? right - arcTw : alignLeft);
-            float by = y + (rowH - hh) / 2f;
-            float kx0 = bx + bmp.Width / 2f, ky0 = by + bmp.Height / 2f;
-            var st0 = g.Save();
-            g.TranslateTransform(kx0 + offX, ky0);
-            g.ScaleTransform(sc, sc * yScale);   // 鼓面纵向压缩由调用方按 cos(弧角) 给
-            g.TranslateTransform(-kx0, -ky0);
-            g.DrawImage(bmp, bx, by);
-            g.Restore(st0);
-            rects.Add(new RectangleF(kx0 - bmp.Width * sc / 2f + offX, ky0 - bmp.Height * sc / 2f, bmp.Width * sc, bmp.Height * sc));
-            cols.Add(c);
         }
+        float x = alignRight ? right - tw : alignLeft;
+        float by = y + (rowH - hh) / 2f;
+        int dx = (int)Math.Round(x + am.X0), dy = (int)Math.Round(by + am.Y0);
+        if (c.A > 0)
+        {
+            DrawArcMask(g, am, dx, dy, c);
+        }
+        rects.Add(new RectangleF(dx, dy, am.W, am.H));
+        cols.Add(c);
     }
     // 行缓存：同一行文字（含描边）只画一次，之后整块贴图。
     // 之前每次 Render 都要对每行做 8 次 DrawString 描边，滚动/换句时每帧重来，4K 字号下每帧要十几毫秒
