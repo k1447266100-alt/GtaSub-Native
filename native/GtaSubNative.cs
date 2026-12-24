@@ -5656,6 +5656,17 @@ class Hud : Form
 
             // 位置在下面跟状态卡一起算
 
+            // 先恢复正常显示状态，再决定这条窄条画不画。
+            // 以前这个自愈块放在 bmp 生成之后：visibleOn 还是 false 时先把窄条位图清成透明，
+            // 后面才把 visibleOn 点亮，结果卡片自己亮回来、卡片下方这条字幕条却是空的。
+            if (!visibleOn && IsPolice && !UserHidden && !PreviewForce && policeStatus != null
+                && Style.CaptionsOn && Style.PoliceOn && Style.PoliceStatusOn)
+            {
+                visibleOn = true;
+                RaiseTopMost();
+                Log("[警情] 卡片有数据但这条是隐藏的，自动点亮");
+            }
+
             using (var bmp = new Bitmap(wi, hi, PixelFormat.Format32bppArgb))
             using (var g = Graphics.FromImage(bmp))
             {
@@ -5772,15 +5783,8 @@ class Hud : Form
                 }
                 // 状态卡和重大事件条也挂在「这条该不该显示」上：总开关（警用电台这一路）
                 // 卡片手里有真实数据、设置也允许显示，却因为别处把这条留在了隐藏状态
-                // （预览收尾、跟随游戏来回切、演示关闭）——这时自己亮回来，
-                // 否则表现就是「得去设置里把开关关一次再开一次才看得见」。
-                if (!visibleOn && IsPolice && !UserHidden && !PreviewForce && policeStatus != null
-                    && Style.CaptionsOn && Style.PoliceOn && Style.PoliceStatusOn)
-                {
-                    visibleOn = true;
-                    RaiseTopMost();
-                    Log("[警情] 卡片有数据但这条是隐藏的，自动点亮");
-                }
+                // （预览收尾、跟随游戏来回切、演示关闭）——前面已经先把 visibleOn 自愈点亮，
+                // 再生成卡片/窄条位图，避免「卡片出来了、窄条位图是透明」的时序漏洞。
                 // 关掉时 visibleOn 已经是 false，不改这里的话卡片不跟着消失，只少了下面的字幕条。
                 var cardBmp = visibleOn ? BuildStatusCard(unit) : null;
                 var majBmp = visibleOn ? BuildMajorEvent(unit) : null;
