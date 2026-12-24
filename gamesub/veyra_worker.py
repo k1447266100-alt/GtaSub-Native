@@ -878,8 +878,8 @@ def _serve_native_probe(fd, language='zh-Hans'):
                 st = police_state.status or {}
                 if not st.get('deployments') and not st.get('lastReport'):
                     caps = [c for c in caps if c.get('source_kind') != 'police']
-                elif not st.get('deployments'):
-                    # 只剩旧的 lastReport、现场没有出警单位时，玩家听不到非空间化调度频道；
+                elif not any(st.get(k) for k in ('deployments', 'wantedPhase', 'location', 'majorEvent', 'threat')):
+                    # 只剩旧的 lastReport、现场没有出警/追捕等活跃警情时，玩家听不到非空间化调度频道；
                     # 这时只保留附近警员真正说出来的空间化语音，不显示孤立调度字幕。
                     caps = [c for c in caps
                             if not (c.get('source_kind') == 'police' and c.get('dispatch'))]
