@@ -1,15 +1,19 @@
 # GtaSub-Native
 
-GtaSub 原生版独立仓库：原生 HUD（C#）、游戏内音频探针 AudioProbe（C++）以及 VODKA 侧字幕/电台处理引擎（Python）。
+GtaSub 原生版独立仓库：原生 HUD（C#）、游戏内音频探针（C++）以及 VODKA 侧字幕/电台处理引擎（Python）。
 
-外挂版、公共字幕库和发布数据不放在本仓库。
+外挂版不放在本仓库。
 
 ## 目录
 
 - `native/`：Windows 原生 HUD 源码与构建脚本（`GtaSubNative.cs`、`UiTabsNative.cs`、`GtaSubUpdate.cs`、`uiexp/`）。
-- `audio-probe/`：AudioProbe 源码、头文件与编译脚本。
-- `gamesub/`：原生版 worker 与探针解析逻辑（`veyra_worker.py`、`probe_radio.py`、`probe_speech.py` 等）。
+- `audio-probe/`：AudioProbe 源码、头文件与编译脚本；实际部署的 `GtaSub.asi` 由 `AudioProbe.vise.cpp` 编译。
+- `gamesub/`：原生版 worker 与探针解析逻辑（`veyra_worker.py`、`probe_radio.py`、`probe_speech.py` 等）及运行时 DLL。
 - `pack/`：构建原生字幕包/警用包的脚本和 manifest。
+- `data/`：原生版所需数据（字幕包、电台目录、歌曲库、探针映射、电台信息等）。
+- `police/`、`npc/`、`ui/`：警用包、说话人键表和界面文件。
+- `runtime/`：便携 Python 运行时。
+- `bin/`：现成可用的 `GtaSub.asi` 和 `GtaSubNative.exe`。
 - `docs/`：原生版说明文档。
 
 ## 构建
@@ -20,24 +24,17 @@ HUD：
 powershell -ExecutionPolicy Bypass -File native\build-native.ps1
 ```
 
-AudioProbe：
+实际部署的 `GtaSub.asi`：
 
 ```bat
-audio-probe\build-audio-probe.bat
+audio-probe\build-gtasub-asi.bat
 ```
 
 Python 侧代码不需要编译，部署到 `VODKA\mods\GtaSub\GameSub\app\gamesub` 后由 worker 加载。
 
-## 数据与发布产物
+## 直接部署
 
-以下大文件不在仓库内，作为发布资产或从公共数据仓维护：
-
-- `gtasub_subs.pack.sqlite`
-- `police-slim.pack`
-- `radio_stations.json`
-- `catalog.vsc`
-- `probe_map.sqlite`
-- 运行时 Python 与 `.dll` 依赖
+仓库里已经带了运行所需的全部数据、运行时和二进制文件。把 `bin\GtaSub.asi` 放到 `VODKA\mods\`，再把本仓库里的 `gamesub`、`data`、`police`、`npc`、`ui`、`runtime` 和 `bin\GtaSubNative.exe` 按原目录结构放进 `VODKA\mods\GtaSub\GameSub\` 即可（`data` 内容对应 `GameSub` 根目录文件）。
 
 ## 说明
 
