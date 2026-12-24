@@ -262,6 +262,10 @@ class ProbeSpeech:
         self._events = []
         self._radio_events = []
         self._radio_cues = None
+        self._radio_cue_by_aid = None
+        self._radio_st_cues = None
+        self._radio_voice_stream = None
+        self._radio_stream_stations = None
         self._radio_meta = None
         self._radio_state_key = None
         self._radio_st_name = None
@@ -636,6 +640,7 @@ class ProbeSpeech:
         if self._radio_cues is not None:
             return self._radio_cues
         cues = {}
+        by_aid = {}
         try:
             if self._pack_db is None and self._pack_path.is_file():
                 self._pack_db = sqlite3.connect(self._pack_path.as_uri() + '?mode=ro', uri=True)
@@ -659,10 +664,72 @@ class ProbeSpeech:
                             cl.append((a, b, str(src), str(zh)))
                     if cl:
                         cues[key] = (audio_id, cl)
+                        by_aid[audio_id] = cl
         except Exception:
             cues = {}
+            by_aid = {}
         self._radio_cues = cues
+        self._radio_cue_by_aid = by_aid
         return cues
+
+    def _ensure_radio_st_cues(self):
+        """按“电台名 -> 流号 -> [(voice, audio_id, cues, station), ...]”精确索引。
+
+        同一个 29 位流号在不同电台语音库里会重复（如 19177667 在每个台都是不同的
+        主持人 intro）。只按流号索引会把别台的台词顶掉或误判成别台，必须按当前
+        电台取条目；同一电台有多组声线时再用 voice 区分。
+        """
+        if self._radio_st_cues is not None:
+            return self._radio_st_cues, self._radio_voice_stream, self._radio_stream_stations
+        self._ensure_radio_cues()
+        by_aid = self._radio_cue_by_aid or {}
+        meta = self._radio_metadata() or {}
+        raw = meta.get('station_cues') or {}
+        st_cues = {}
+        voice_stream = {}
+        stream_stations = {}
+        for station, smap in raw.items():
+            if not isinstance(smap, dict):
+                continue
+            for stream, items in smap.items():
+                if not isinstance(items, list):
+                    items = [items]
+                for pair in items:
+                    try:
+                        aid, voice = pair[0], pair[1]
+                    except Exception:
+                        continue
+                    cl = by_aid.get(aid)
+                    if not cl:
+                        continue
+                    vh = str(voice or '').lower()
+                    rec = (vh, aid, cl, station)
+                    sh = stream.lower()
+                    st_cues.setdefault(station, {}).setdefault(sh, []).append(rec)
+                    if vh:
+                        old = voice_stream.get((vh, sh))
+                        if old is None:
+                            voice_stream[(vh, sh)] = rec
+                        elif old is not False and old[1] != aid:
+                            voice_stream[(vh, sh)] = False
+                    stream_stations.setdefault(sh, set()).add(station)
+        self._radio_st_cues = st_cues
+        self._radio_voice_stream = voice_stream
+        self._radio_stream_stations = stream_stations
+        return st_cues, voice_stream, stream_stations
+
+    @staticmethod
+    def _radio_pick_entry(entries, voice_hex):
+        if not entries:
+            return None
+        if voice_hex:
+            for rec in entries:
+                if rec[0] and rec[0] == voice_hex:
+                    return rec
+            # 条目自带声线信息但和本次语音声线对不上：这是别台的预读，不能退回第一条
+            if any(rec[0] for rec in entries):
+                return None
+        return entries[0]
 
     def _radio_event(self, item):
         """语音钩子里的非空间化电台语音：query 低 29 位就是电台音频流号。"""
@@ -679,51 +746,86 @@ class ProbeSpeech:
         if dist >= 0:
             return False
         stream = query & STREAM_MASK
-        hit = self._ensure_radio_cues().get('%08x' % stream)
-        if hit is None:
-            return False
+        sh = '%08x' % stream
+        try:
+            voice = int(item.get('voice') or 0)
+        except (TypeError, ValueError):
+            voice = 0
+        vh = '%08x' % voice
+        st_cues, voice_map, stream_stations = self._ensure_radio_st_cues()
+        legacy = self._ensure_radio_cues()
         st_name = self._current_station_name()
+        chosen = None
+        # 1) voice+stream 全局唯一时直接确定条目（同台多声线也能区分）
+        vrec = voice_map.get((vh, sh))
+        if vrec:
+            chosen = vrec
+        # 2) 用当前电台 + 流号精确取条目，不再按单台名单过滤
+        if chosen is None and st_name:
+            chosen = self._radio_pick_entry((st_cues.get(st_name) or {}).get(sh), vh)
+        # 3) 不在 station_cues 里的旧/通用电台条目：沿用旧索引兜底
+        legacy_hit = None
+        if chosen is None and sh not in stream_stations:
+            legacy_hit = legacy.get(sh)
+            if legacy_hit is not None:
+                chosen = ('', legacy_hit[0], legacy_hit[1], None)
+        if chosen is None and sh not in stream_stations and legacy_hit is None:
+            return False
         if st_name and self._radio_last_st is not None and st_name != self._radio_last_st:
             self._radio_events = []
             self._radio_switched = True
         if st_name:
             self._radio_last_st = st_name
-        names = (self._radio_metadata().get('cues') or {}).get('%08x' % stream) or []
-        audio_id, cues = hit
-        try:
-            voice = int(item.get('voice') or 0)
-        except (TypeError, ValueError):
-            voice = 0
+        names = [chosen[3]] if chosen and chosen[3] else []
+        if not names:
+            names = list((self._radio_metadata().get('cues') or {}).get(sh) or [])
+        if not names:
+            names = sorted(stream_stations.get(sh) or [])
+        if chosen is not None:
+            audio_id, cues, ent_st = chosen[1], chosen[2], chosen[3]
+        else:
+            audio_id, cues, ent_st = '', [], None
         now = time.perf_counter()
         # 同一段主持人音频在句间停顿超过探针 700ms 重复间隔时，语音钩子会把同一个流
         # 再上报一次。不能把它当成新一段从 0 开始计时，否则停顿多久，后面的字幕就整体慢多久。
         for evs in (self._radio_events, self._radio_pending):
             for ev in reversed(evs):
-                if ev.get('audio_id') != audio_id:
+                if audio_id:
+                    same = ev.get('audio_id') == audio_id
+                else:
+                    same = (not ev.get('audio_id')) and ev.get('stream') == sh
+                if not same:
                     continue
                 ev_cues = ev.get('cues') or []
                 ev_end = ev_cues[-1][1] if ev_cues else 0.0
-                if now - ev['start'] <= ev_end + 0.5:
-                    if st_name:
+                if now - ev['start'] <= ev_end + 0.5 or (not ev_cues and now - ev['start'] <= 3.0):
+                    if audio_id and st_name and ent_st == st_name:
                         ev['st'] = st_name
-                    if names:
-                        ev['names'] = list(names)
+                        ev['cues'] = cues
+                        ev['names'] = [st_name]
                     return True
         entry = dict(audio_id=audio_id, cues=cues, start=now - RADIO_HOOK_CONFIRM_SEC,
-                     voice='%08x' % voice, st=st_name, names=list(names))
-        if not st_name or (names and st_name not in names):
-            # 调台瞬间 state 里的 ns 还停留在旧台/尚未就绪：先挂起，等新台名同步后再确认，
-            # 只有真的切到该台词所属台才放行，避免把别台串进来。
-            if names:
-                self._radio_pending.append(entry)
-                if len(self._radio_pending) > 16:
-                    del self._radio_pending[:-16]
-                return True
-            return False
-        self._radio_events.append(entry)
-        if len(self._radio_events) > 16:
-            del self._radio_events[:-16]
-        return True
+                     voice=vh, stream=sh, st=None, names=list(names))
+        direct = False
+        if st_name and audio_id:
+            if ent_st:
+                direct = (ent_st == st_name)
+            else:
+                direct = (not names) or (st_name in names)
+        if direct:
+            entry['st'] = st_name
+            self._radio_events.append(entry)
+            if len(self._radio_events) > 16:
+                del self._radio_events[:-16]
+            return True
+        if names:
+            # 调台瞬间 state 里的 ns 还停留在旧台/尚未就绪，或这是别台的预读语音：
+            # 先挂起，只有 state 真的同步到台词所属台才在海报阶段放行。
+            self._radio_pending.append(entry)
+            if len(self._radio_pending) > 16:
+                del self._radio_pending[:-16]
+            return True
+        return False
 
     def take_radio_clear(self):
         flag = self._radio_switched
@@ -743,11 +845,17 @@ class ProbeSpeech:
                 self._radio_switched = True
                 return None
         if self._radio_pending:
+            st_cues, _, _ = self._ensure_radio_st_cues()
             keep_p = []
             for p in self._radio_pending:
-                if cur_st and cur_st in (p.get('names') or []):
-                    p['st'] = cur_st
-                    self._radio_events.append(p)
+                rec = None
+                if cur_st:
+                    rec = self._radio_pick_entry((st_cues.get(cur_st) or {}).get(p.get('stream') or ''), p.get('voice') or '')
+                if rec is not None and rec[3] == cur_st:
+                    p['audio_id'], p['cues'], p['st'] = rec[1], rec[2], cur_st
+                    p['names'] = [cur_st]
+                    if not any(ev.get('audio_id') == rec[1] for ev in self._radio_events):
+                        self._radio_events.append(p)
                 elif now - p['start'] <= 2.5:
                     keep_p.append(p)
             self._radio_pending = keep_p
