@@ -2041,7 +2041,8 @@ static void launchGtaSubAt(const wchar_t* exe) {
 
 static DWORD WINAPI launchGtaSubThread(LPVOID) {
     // 加载本 ASI 时顺带拉起字幕界面（GtaSub 是独立进程，不能在游戏进程里跑）。
-    // 不限定 VODKA：按 ASI 所在目录、所在进程目录逐级向上找 GtaSub\GtaSubNative.exe / GtaSubNative.exe，
+    // 不限定 VODKA：按 ASI 所在目录、所在进程目录逐级向上找 GtaSub\GtaSubNative.exe、
+    // mods\GtaSub\GtaSubNative.exe（VISE / 常见 mods 布局）或 GtaSubNative.exe，
     // 再回退旧外挂 GtaSub.exe；也支持环境变量 GAMESUB_EXE 直接指定 exe 路径。
     Sleep(500);
     wchar_t exe[MAX_PATH]{};
@@ -2083,9 +2084,17 @@ static DWORD WINAPI launchGtaSubThread(LPVOID) {
                 if (!dup) wcscpy_s(bases[nb++], MAX_PATH, cur);
             }
         }
-        const wchar_t* rels[] = { L"GtaSub\\GtaSubNative.exe", L"GtaSubNative.exe", L"GtaSub\\GtaSub.exe", L"GtaSub.exe" };
+        const wchar_t* rels[] = {
+            L"GtaSub\\GtaSubNative.exe",
+            L"GtaSub\\GtaSub.exe",
+            L"mods\\GtaSub\\GtaSubNative.exe",
+            L"mods\\GtaSub\\GtaSub.exe",
+            L"GtaSubNative.exe",
+            L"GtaSub.exe"
+        };
+        const int relCount = (int)(sizeof(rels) / sizeof(rels[0]));
         for (int i = 0; i < nb && !exe[0]; ++i) {
-            for (int j = 0; j < 4; ++j) {
+            for (int j = 0; j < relCount; ++j) {
                 wchar_t cand[MAX_PATH]{};
                 swprintf_s(cand, MAX_PATH, L"%s\\%s", bases[i], rels[j]);
                 if (fileExistsW(cand)) { wcscpy_s(exe, MAX_PATH, cand); break; }

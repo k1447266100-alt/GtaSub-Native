@@ -34,7 +34,7 @@ Python 侧代码不需要编译，部署到 `VODKA\mods\GtaSub\GameSub\app\games
 
 ## 直接部署
 
-仓库里已经带了运行所需的全部数据、运行时和二进制文件。把 `bin\GtaSub.asi` 放到 `VODKA\mods\`（VISE 则放到游戏根目录的 `plugins\`），再把本仓库里的 `gamesub`、`data`、`police`、`npc`、`ui`、`runtime` 和 `bin\GtaSubNative.exe` 按原目录结构放进 `VODKA\mods\GtaSub\GameSub\`（VISE 可放游戏根目录 `GtaSub\GameSub\`）即可（`data` 内容对应 `GameSub` 根目录文件）。`GameSub\native.mode` 必须保留，worker 靠它进入原生探针模式。
+仓库里已经带了运行所需的全部数据、运行时和二进制文件。把 `bin\GtaSub.asi` 放到 `VODKA\mods\`（VISE 则放到游戏根目录的 `plugins\`），再把本仓库里的 `gamesub`、`data`、`police`、`npc`、`ui`、`runtime` 和 `bin\GtaSubNative.exe` 按原目录结构放进 `VODKA\mods\GtaSub\GameSub\`（VISE 可放游戏根目录 `GtaSub\GameSub\` 或 `mods\GtaSub\GameSub\`，ASI 会自动拉起 exe 并定位 `AudioProbe.state`，不需要设环境变量）即可（`data` 内容对应 `GameSub` 根目录文件）。`GameSub\native.mode` 必须保留，worker 靠它进入原生探针模式。
 
 ## 说明
 

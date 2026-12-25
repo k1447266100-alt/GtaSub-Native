@@ -20,7 +20,7 @@
   "require_probe_assets": true,
   "require_catalog": true,
   "extra_files": [
-    {"src": "E:\\xl\\GtaSub\\tools\\AudioProbe\\AudioProbe.asi", "dst": "GtaSub.asi"},
+    {"src": "E:\\xl\\GtaSub-Native\\bin\\GtaSub.asi", "dst": "GtaSub.asi"},
     {"src": "E:\\xl\\GtaSub\\tools\\原生精简版说明.txt", "dst": "先看这里-安装步骤.txt"},
     {"src": "E:\\xl\\GtaSub\\tools\\resources.native.slim.json", "dst": "GameSub\\resources.json"},
     {"src": "E:\\xl\\GtaSub\\tools\\native.mode", "dst": "GameSub\\native.mode"},

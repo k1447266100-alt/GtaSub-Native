@@ -21,7 +21,7 @@
   ],
   "require_probe_assets": true,
   "extra_files": [
-    {"src": "E:\\xl\\GtaSub\\tools\\AudioProbe\\AudioProbe.asi", "dst": "GtaSub.asi"},
+    {"src": "E:\\xl\\GtaSub-Native\\bin\\GtaSub.asi", "dst": "GtaSub.asi"},
     {"src": "E:\\xl\\GtaSub\\tools\\build_probe_map.py", "dst": "tools\\build_probe_map.py"},
     {"src": "E:\\xl\\GtaSub\\tools\\build_native_speech_db.py", "dst": "tools\\build_native_speech_db.py"},
     {"src": "E:\\xl\\GtaSub\\tools\\resources.native.json", "dst": "GameSub\\resources.json"},
