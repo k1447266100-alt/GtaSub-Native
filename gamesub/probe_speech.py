@@ -261,8 +261,6 @@ class ProbeSpeech:
         self._lookup_seen = {}
         self._audio_seen = {}
         self._pending_lookup = {}
-        # 实际说话事件里带 query、但没有等到通道绑定 play 的调度语音（stream -> (mono, seq)）
-        self._deferred_dispatch = {}
         self._police_starts = []
         self._partial = b''
         self._events = []
@@ -618,7 +616,7 @@ class ProbeSpeech:
         return None
 
     def _emit_dispatch_resolved(self, resolved, occurrence, seq=0, live=False):
-        """把一条已解析的调度语音挂进字幕/警情事件；lookup play 与直出说话事件共用去重。"""
+        """把一条已确认播放的调度语音挂进字幕/警情事件。"""
         kind, cues, addr, audio_id = resolved
         now = time.perf_counter()
         last = self._lookup_seen.get(addr)
@@ -647,48 +645,6 @@ class ProbeSpeech:
                 dispatch=True))
         return True
 
-    def _dispatch_query_event(self, item):
-        """调度语音直出事件（voice=7adf9b10, partial=0, query=流号）作为播放证据。
-
-        AudioProbe 的通道扫描有时把真正在播的调度流当成未绑定通道（只写 DISPSKIP），
-        不会写 lookup play；但说话钩子已经实际触发并带 query。这里用 query 关联最近一次
-        已解析的 dispatch lookup，避免完全依赖 play 而漏整句字幕。
-        """
-        try:
-            query = int(item.get('query') or 0)
-            partial = int(item.get('partial') or 0)
-            take = int(item.get('take') or 0)
-        except (TypeError, ValueError):
-            return False
-        if not query or partial or not take:
-            return False
-        try:
-            dist = float(item.get('dist'))
-        except (TypeError, ValueError):
-            dist = -1.0
-        if dist >= 0:
-            return False
-        stream = query & STREAM_MASK
-        seq = int(item.get('seq') or 0)
-        now = time.perf_counter()
-        chosen = None
-        for key, (ts, resolved) in list(self._pending_lookup.items()):
-            if key[3] != stream or now - ts > 600.0:
-                continue
-            if chosen is None or ts > chosen[0]:
-                chosen = (ts, resolved)
-        if chosen is None:
-            self._deferred_dispatch[stream] = (now, seq)
-            if len(self._deferred_dispatch) > 128:
-                self._deferred_dispatch = {k: v for k, v in self._deferred_dispatch.items()
-                                           if now - v[0] <= 10.0}
-            return False
-        self._deferred_dispatch.pop(stream, None)
-        self._emit_dispatch_resolved(
-            chosen[1], 'speechq:%08x:%d' % (stream, int(now * 1000)),
-            seq=seq, live=True)
-        return True
-
     def _add_lookup_event(self, item):
         if self.cat is None or not self._bank_size_map:
             return
@@ -712,12 +668,6 @@ class ProbeSpeech:
             resolved = self._resolve_lookup_text(item)
             if resolved is not None:
                 self._pending_lookup[key] = (now, resolved)
-                deferred = self._deferred_dispatch.pop(h, None)
-                if deferred is not None and now - deferred[0] <= 5.0:
-                    seq = deferred[1] if len(deferred) > 1 else 0
-                    self._emit_dispatch_resolved(
-                        resolved, 'speechq:%08x:%d' % (h, int(now * 1000)),
-                        seq=seq, live=bool(seq))
             if len(self._pending_lookup) > 512:
                 cutoff = now - 600.0
                 self._pending_lookup = {k: v for k, v in self._pending_lookup.items() if v[0] > cutoff}
@@ -1062,9 +1012,6 @@ class ProbeSpeech:
             self._last_seq = seq
         # 非空间化电台主持人语音：query 低 29 位直接对应电台字幕包的音频流号
         if self._radio_event(item):
-            return
-        # 调度语音直出事件（partial=0）没有走普通 partial 路径；用 query 关联 dispatch lookup 兜底
-        if self._dispatch_query_event(item):
             return
         voice = int(item.get('voice') or 0)
         partial = int(item.get('partial') or 0)

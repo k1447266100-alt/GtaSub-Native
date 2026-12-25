@@ -25,9 +25,14 @@
     {"src": "E:\\xl\\GtaSub\\tools\\build_probe_map.py", "dst": "tools\\build_probe_map.py"},
     {"src": "E:\\xl\\GtaSub\\tools\\build_native_speech_db.py", "dst": "tools\\build_native_speech_db.py"},
     {"src": "E:\\xl\\GtaSub\\tools\\resources.native.json", "dst": "GameSub\\resources.json"},
+    {"src": "E:\\xl\\GtaSub\\tools\\native.mode", "dst": "GameSub\\native.mode"},
+    {"src": "E:\\xl\\GtaSub\\tools\\原生精简版说明.txt", "dst": "先看这里-安装步骤.txt"},
     {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\npc.subtitles.native.sqlite", "dst": "GameSub\\npc\\subtitles.zh-Hans.sqlite"},
     {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\police.subtitles.native.sqlite", "dst": "GameSub\\police\\2026.12.9-mile-zero\\unified.subtitles.zh-Hans.sqlite"},
     {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\libs.keep", "dst": "GameSub\\libs\\.keep"},
     {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\speaker_keys.json", "dst": "GameSub\\npc\\speaker_keys.json"}
+  ],
+  "require_files": [
+    "GameSub\\native.mode"
   ]
 }
