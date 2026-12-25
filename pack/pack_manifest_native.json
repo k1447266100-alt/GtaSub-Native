@@ -33,6 +33,22 @@
     {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\speaker_keys.json", "dst": "GameSub\\npc\\speaker_keys.json"}
   ],
   "require_files": [
-    "GameSub\\native.mode"
+    "GameSub\\native.mode",
+    "GameSub\\music\\tracks.sqlite",
+    "GameSub\\music\\subtitles.zh-Hans.sqlite",
+    "GameSub\\radio\\tracks.sqlite",
+    "GameSub\\radio\\subtitles.zh-Hans.sqlite",
+    "GameSub\\runtime\\_ssl.pyd",
+    "GameSub\\runtime\\pythonw.exe"
+  ],
+  "gameSub_fallback_include": [
+    "runtime/_ssl.pyd",
+    "runtime/libcrypto-3.dll",
+    "runtime/libssl-3.dll",
+    "runtime/pythonw.exe",
+    "music/tracks.sqlite",
+    "music/subtitles.zh-Hans.sqlite",
+    "radio/tracks.sqlite",
+    "radio/subtitles.zh-Hans.sqlite"
   ]
 }
