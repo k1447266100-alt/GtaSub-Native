@@ -7531,6 +7531,27 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
         return "";
     }
 
+    static string NormalizeSubjectId(string s)
+    {
+        s = (s ?? "").Trim();
+        if (s == "suspect_1" || s == "A") return "suspect_a";
+        if (s == "suspect_2" || s == "B") return "suspect_b";
+        if (s == "suspect_3" || s == "C") return "suspect_c";
+        return s.Length > 0 ? s : "unattributed";
+    }
+
+    static int AppearanceRank(string s)
+    {
+        switch (NormalizeSubjectId(s))
+        {
+            case "suspect_a": return 0;
+            case "suspect_b": return 1;
+            case "suspect_c": return 2;
+            case "suspect_single": return 3;
+            default: return 99;
+        }
+    }
+
     // ---- 支援单位（deployments）的展示词表，与原生 supportPhase/stageLabel 对齐 ----
     static string SupportPhase(string stage)
     {
@@ -7941,16 +7962,69 @@ public bool HasRealStatus { get { return policeStatus != null && !DemoStatusOn; 
             if (sl.Length == 0 && stt == "split") sl = "多名嫌犯 · 已分开";
             if (sl.Length > 0) rows.Add(new string[] { "嫌犯", sl, "", "" });
         }
-        var app = SubDict(d, "appearance");
-        if (app != null)
+        var appEntries = new List<Dictionary<string, object>>();
+        object appsObj;
+        if (d.TryGetValue("appearances", out appsObj) && appsObj != null && !(appsObj is string))
         {
-            string desc = SV(app, "description");
-            if (desc.Length == 0)
+            var appsEn = appsObj as System.Collections.IEnumerable;
+            if (appsEn != null)
             {
-                string sex = SV(app, "sex"), build = SV(app, "build"), age = SV(app, "age");
-                desc = (sex + (build.Length > 0 ? " · " + build : "") + (age.Length > 0 ? " · " + age : "")).Trim();
+                foreach (var ao in appsEn)
+                {
+                    var item = ao as Dictionary<string, object>;
+                    if (item != null) appEntries.Add(item);
+                }
             }
-            if (desc.Length > 0) rows.Add(new string[] { "外观", desc, "", "" });
+        }
+        if (appEntries.Count == 0)
+        {
+            var app = SubDict(d, "appearance");
+            if (app != null) appEntries.Add(app);
+        }
+        if (appEntries.Count > 0)
+        {
+            appEntries.Sort(delegate(Dictionary<string, object> a, Dictionary<string, object> b)
+            {
+                return AppearanceRank(SV(a, "subjectId")).CompareTo(AppearanceRank(SV(b, "subjectId")));
+            });
+            bool hasAttributed = false;
+            foreach (var item in appEntries)
+            {
+                string sid = NormalizeSubjectId(SV(item, "subjectId"));
+                if (sid == "suspect_a" || sid == "suspect_b" || sid == "suspect_c")
+                {
+                    hasAttributed = true;
+                    break;
+                }
+            }
+            var seenSubjects = new Dictionary<string, bool>();
+            int appShown = 0;
+            int appLimit = hasAttributed ? 3 : 2;
+            foreach (var app in appEntries)
+            {
+                string sid = NormalizeSubjectId(SV(app, "subjectId"));
+                if (seenSubjects.ContainsKey(sid)) continue;
+                // 多人案件只把明确归属 A/B/C 的描述分行显示；未归属的补充段
+                // 不冒充某个人，避免又把 A/B 挤掉或挂错人。
+                if (hasAttributed && sid != "suspect_a" && sid != "suspect_b" && sid != "suspect_c") continue;
+                string desc = SV(app, "description");
+                if (desc.Length == 0)
+                {
+                    string sex = SV(app, "sex"), build = SV(app, "build"), age = SV(app, "age");
+                    desc = (sex + (build.Length > 0 ? " · " + build : "") + (age.Length > 0 ? " · " + age : "")).Trim();
+                }
+                if (desc.Length == 0) continue;
+                seenSubjects[sid] = true;
+                string label = "外观补充";
+                if (sid == "suspect_a") label = "外观 A";
+                else if (sid == "suspect_b") label = "外观 B";
+                else if (sid == "suspect_c") label = "外观 C";
+                else if (sid == "suspect_single") label = hasAttributed ? "外观补充" : "外观";
+                else label = (hasAttributed || appShown > 0) ? "外观补充" : "外观";
+                rows.Add(new string[] { label, desc, "", "" });
+                appShown++;
+                if (appShown >= appLimit) break;
+            }
         }
         object cl;
         if (d.TryGetValue("clothing", out cl) && cl != null)
@@ -16021,7 +16095,7 @@ var okBtn = new Button { Text = "确定", Left = 386, Top = 258, Width = 116, He
 
 static class Program
 {
-    public const string Ver = "1.6.8";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
+    public const string Ver = "1.6.9";   // 版本号：发出去之后更新只换 exe，这里能看出对方跑的是哪版
     public const int Rev = 0;            // 同版本小修修订号：Ver 不变也能靠它触发自动更新（0 = 首发）
     // 引擎 resources.json 的绝对路径：客户端要拿它旁边的 npc/speaker_keys.json
     public static string ResourcesFile = "";

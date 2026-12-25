@@ -142,6 +142,9 @@ POLICE_DISPATCH_KINDS = {2, 3, 4, 5}  # 调度中心/空中/警员电台：真�
 POLICE_NEAR_DIST = 35.0  # 米：无警情时的现场警员语音，超过这个距离视为背景闲聊
 POLICE_ACTIVE_MAX_DIST = 100.0  # 米：真实调度窗口内，超过这个距离的警员语音仍听不到，按背景处理
 POLICE_DISPATCH_HOLD_SECONDS = 45.0  # 秒：一次真实调度/警频后，这段时间内允许较远的现场警员语音
+# 全 0 时先到的第一条调度语音最多暂存这么久：native 进度变非 0 后补出第一句；
+# 超过这个时间仍是全 0，就按环境广播丢弃，避免久后犯事时冒出旧句子。
+NATIVE_FIRST_LINE_HOLD_SECONDS = 2.0
 # 警频纯应答/回执短句（整句只说“收到/明白/好的/Copy that”这类）不出字幕；
 # 必须整句都是回执才算，带后续内容的（“收到，正在前往现场”）照常出字幕。
 _ACK_TOKEN = (
@@ -333,6 +336,7 @@ class ProbeSpeech:
         self._slot_read_until = [0.0] * NPC_LANES
         self._slot_shown_pres = [None] * NPC_LANES
         self._talk_state = {}    # gid -> {shown, last_mono}：新对话短句开头先压住，出现正常句后开始显示
+        self._pending_native_dispatch = []
 
     def close(self):
         if self.cat is not None:
@@ -559,7 +563,7 @@ class ProbeSpeech:
                     return rec[0], cues, slot[1], audio_id
         return None
 
-    def _add_lookup_event(self, item):
+    def _add_lookup_event(self, item, _replay=False):
         if self.cat is None or not self._bank_size_map:
             return
         try:
@@ -600,6 +604,13 @@ class ProbeSpeech:
             if resolved is None:
                 return
             kind, cues, addr, audio_id = resolved
+        # 玩家警情 native 字段全 0 时，调度电台是环境/世界广播：先暂存等待进度变非 0，
+        # 超过 NATIVE_FIRST_LINE_HOLD_SECONDS 仍全 0 再丢弃，不写入警情档案。
+        # 旧探针无 native 字段时 _native_law_idle() 返回 False，不影响兼容。
+        if self._native_law_idle():
+            if not _replay:
+                self._pending_native_dispatch.append((time.perf_counter(), 'lookup', item))
+            return
         last = self._lookup_seen.get(addr)
         if last is not None and now - last < 0.4:
             return
@@ -653,6 +664,51 @@ class ProbeSpeech:
         except Exception:
             pass
         return self._radio_state_data or {}
+
+    def _native_law_idle(self):
+        """native 警情字段全 0 且探针 8 项调用正常时，认为当前没有玩家警情。
+
+        旧探针没有 native 块或 ok != 255 时返回 False，不做门控，避免把旧版调度字幕全部吞掉。
+        """
+        try:
+            data = self._radio_snapshot()
+            na = data.get('native') if isinstance(data, dict) else None
+            if not isinstance(na, dict):
+                return False
+            if int(na.get('ok') or 0) != 255:
+                return False
+            for key in ('wanted', 'score', 'found', 'incident', 'arrested', 'dispatch', 'witnesses'):
+                if int(na.get(key) or 0) != 0:
+                    return False
+        except (TypeError, ValueError, AttributeError):
+            return False
+        return True
+
+    def _flush_native_dispatch(self):
+        """把全 0 时暂存的第一条调度语音在 native 进度变非 0 后补放出去。
+
+        仍为全 0 时只保留 NATIVE_FIRST_LINE_HOLD_SECONDS 内的暂存项，过期丢弃。
+        """
+        pending = getattr(self, '_pending_native_dispatch', None)
+        if not pending:
+            return False
+        now = time.perf_counter()
+        if self._native_law_idle():
+            cutoff = now - NATIVE_FIRST_LINE_HOLD_SECONDS
+            self._pending_native_dispatch = [p for p in pending if p[0] >= cutoff]
+            return False
+        self._pending_native_dispatch = []
+        released = False
+        for _, typ, payload in pending:
+            try:
+                if typ == 'lookup':
+                    self._add_lookup_event(payload, _replay=True)
+                else:
+                    self._add_event(payload, _replay=True)
+                released = True
+            except Exception:
+                pass
+        return released
 
     def _radio_playing(self):
         """电台是否真的在出声。
@@ -943,7 +999,7 @@ class ProbeSpeech:
             return True
         return now <= self._police_dispatch_until and dist <= POLICE_ACTIVE_MAX_DIST
 
-    def _add_event(self, item):
+    def _add_event(self, item, _replay=False):
         evt = str(item.get('event') or '')
         if evt == 'move':
             move_of = int(item.get('move_of') or 0)
@@ -975,17 +1031,18 @@ class ProbeSpeech:
                         ev['stop_mono'] = now_m
                         break
             return
-        if self.cat is None and not self._pack_path.is_file():
-            return
+        if not _replay:
+            if self.cat is None and not self._pack_path.is_file():
+                return
         seq = int(item.get('seq') or 0)
-        if seq and seq <= self._last_seq:
+        if not _replay and seq and seq <= self._last_seq:
             # 探针重载后 seq 从 1 重新计数（speech 文件是追加写的）：旧会话的 _last_seq 很大，
             # 不能把新会话的第一批事件当重复全丢掉；检测到 seq 跳回开头就重置游标收下它。
             if seq <= 2 or self._last_seq - seq >= 64:
                 self._last_seq = 0
             else:
                 return
-        if seq:
+        if seq and not _replay:
             self._last_seq = seq
         # 非空间化电台主持人语音：query 低 29 位直接对应电台字幕包的音频流号
         if self._radio_event(item):
@@ -1074,7 +1131,15 @@ class ProbeSpeech:
             gid = self._assign_group(voice_out, pos, dist)
             gdist = ev_dist0
         start = time.perf_counter()
+        idle = self._native_law_idle() if kind in POLICE_KINDS else False
         if kind in POLICE_KINDS:
+            if idle and kind in POLICE_DISPATCH_KINDS:
+                # 玩家警情 native 字段全 0 时，调度/电台警频不能凭空出现或进入档案；
+                # 先暂存第一条，等进度变非 0 后补放，过期仍全 0 则丢弃。
+                # 现场近身警员闲聊（kind=1）仍按原距离规则处理，只是不写警情档案。
+                if not _replay:
+                    self._pending_native_dispatch.append((time.perf_counter(), 'speech', item))
+                return
             if kind in POLICE_DISPATCH_KINDS:
                 # 真实调度/电台警频：放行，并开启一小段“当前有警情”的窗口。
                 self._police_dispatch_until = max(self._police_dispatch_until, start + POLICE_DISPATCH_HOLD_SECONDS)
@@ -1099,7 +1164,7 @@ class ProbeSpeech:
             voice=voice_out, dist=dist, gid=gid, gdist=gdist, pos=pos,
             ack=is_police_ack(cues) if kind in POLICE_KINDS else False,
             dispatch=(dist is None) if kind in POLICE_KINDS else False))
-        if kind in POLICE_KINDS and audio_id:
+        if kind in POLICE_KINDS and audio_id and not idle:
             self._police_starts.append(dict(
                 audio_id=audio_id, kind=kind, start=start,
                 occurrence='speech:%d:%s' % (seq, audio_id),
@@ -1266,6 +1331,7 @@ class ProbeSpeech:
         self._slot_read_until = [0.0] * NPC_LANES
         self._slot_shown_pres = [None] * NPC_LANES
         self._talk_state = {}
+        self._pending_native_dispatch = []
         self._next_scan_t = 0.0
 
     def _live_aim(self):
@@ -1503,6 +1569,8 @@ class ProbeSpeech:
     def captions(self, now_us):
         """返回本轮应显示的字幕：警用 1 条；路人只取离玩家最近的两组，各 1 条。"""
         mono = time.monotonic()
+        if self._flush_native_dispatch():
+            self._next_scan_t = 0.0
         focus = self._focus_active()
         was_focus = getattr(self, '_focus_prev', False)
         if focus != was_focus:

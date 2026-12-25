@@ -24,6 +24,7 @@
   "require_probe_assets": true,
   "extra_files": [
     {"src": "E:\\xl\\GtaSub-Native\\bin\\GtaSub.asi", "dst": "GtaSub.asi"},
+    {"src": "E:\\xl\\GtaSub-Native\\police\\police-slim.pack", "dst": "GameSub\\police\\police-slim.pack"},
     {"src": "E:\\xl\\GtaSub\\tools\\build_probe_map.py", "dst": "tools\\build_probe_map.py"},
     {"src": "E:\\xl\\GtaSub\\tools\\build_native_speech_db.py", "dst": "tools\\build_native_speech_db.py"},
     {"src": "E:\\xl\\GtaSub\\tools\\resources.native.json", "dst": "GameSub\\resources.json"},
@@ -45,7 +46,8 @@
     "GameSub\\radio\\tracks.sqlite",
     "GameSub\\radio\\subtitles.zh-Hans.sqlite",
     "GameSub\\runtime\\_ssl.pyd",
-    "GameSub\\runtime\\pythonw.exe"
+    "GameSub\\runtime\\pythonw.exe",
+    "GameSub\\police\\police-slim.pack"
   ],
   "require_root_files": [
     "安装.exe",

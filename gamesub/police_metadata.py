@@ -136,6 +136,95 @@ def _effect_mobility(document):
 EFFECT_FALLBACK_TARGETS = ('wantedPhase', 'visual', 'threat', 'suspects')
 VISUAL_STATES = ('visual', 'regained', 'lost', 'reported', 'suspected')
 PHASE_STATES = ('heat', 'pursuit', 'reported', 'responding', 'visual_lost', 'inactive')
+APPEARANCE_RANK = {'suspect_a': 0, 'suspect_b': 1, 'suspect_c': 2, 'suspect_single': 3}
+APPEARANCE_SUBJECT_ALIASES = {
+    'suspect_1': 'suspect_a', 'suspect_2': 'suspect_b', 'suspect_3': 'suspect_c',
+    'A': 'suspect_a', 'B': 'suspect_b', 'C': 'suspect_c',
+}
+
+
+def _normalize_subject_id(value):
+    subject = str(value or '').strip() or 'unattributed'
+    return APPEARANCE_SUBJECT_ALIASES.get(subject, subject)
+
+
+def _effect_appearances(document):
+    """Per-subject appearance effects; keep subjectId instead of collapsing to one."""
+    out = []
+    for eff in (document.get('ui_annotation') or {}).get('effects') or []:
+        if (eff.get('target') or '') != 'appearance':
+            continue
+        values = eff.get('values') or {}
+        if not isinstance(values, dict):
+            continue
+        subject = _normalize_subject_id(values.get('subjectId'))
+        parts = []
+        attrs = values.get('attributes')
+        if isinstance(attrs, dict):
+            for val in attrs.values():
+                desc = val.get('description') if isinstance(val, dict) else val
+                desc = str(desc or '').strip()
+                if desc and desc not in parts:
+                    parts.append(desc)
+        if not parts:
+            desc = str(values.get('description') or '').strip()
+            if desc:
+                parts.append(desc)
+        if not parts:
+            continue
+        item = dict(subjectId=subject, description=' · '.join(parts))
+        if isinstance(attrs, dict) and attrs:
+            item['attributes'] = attrs
+        out.append(item)
+    return out
+
+
+def _appearance_subject(confirmed, rules, effect_apps):
+    attributed = []
+    for app in effect_apps:
+        subject = _normalize_subject_id(app.get('subjectId'))
+        if subject != 'unattributed' and subject not in attributed:
+            attributed.append(subject)
+    if len(attributed) == 1:
+        return attributed[0]
+    if len(attributed) > 1:
+        return 'unattributed'
+    parameters = [p for p in confirmed.get('parameters', [])
+                  if p.get('value_basis') == 'verified_original_grammar_expansion']
+    subjects = set()
+    for marker, key in (('first suspect', 'suspect_a'), ('second suspect', 'suspect_b'),
+                        ('third suspect', 'suspect_c')):
+        if any(str(p.get('slot_name') or '').startswith(marker) for p in parameters):
+            subjects.add(key)
+    if len(subjects) == 1:
+        return next(iter(subjects))
+    if any(p.get('slot_name') == 'additional suspect is' for p in parameters):
+        return 'additional_unassigned'
+    if any(r.startswith('dispatch: singular suspect description') for r in rules):
+        return 'suspect_single'
+    return 'unattributed'
+
+
+def merge_appearances(previous, updates, stamp):
+    """Keep one current appearance per subject; later reports only replace that subject."""
+    old = [deepcopy(p) for p in (previous or []) if isinstance(p, dict)]
+    if isinstance(updates, dict):
+        updates = [updates]
+    for update in updates or []:
+        if not isinstance(update, dict) or not str(update.get('description') or '').strip():
+            continue
+        subject = _normalize_subject_id(update.get('subjectId'))
+        item = deepcopy(update)
+        item['subjectId'] = subject
+        item['updatedAt'] = stamp
+        idx = next((i for i, p in enumerate(old)
+                    if _normalize_subject_id(p.get('subjectId')) == subject), None)
+        if idx is None:
+            old.append(item)
+        else:
+            old[idx] = item
+    old.sort(key=lambda p: APPEARANCE_RANK.get(_normalize_subject_id(p.get('subjectId')), 99))
+    return old
 
 
 def _effect_fallback(document, result):
@@ -403,9 +492,33 @@ def _project_rule(document):
     garments = clothing_update(c, rules)
     if garments:
         result['clothing'] = garments
-    if any('suspect description' in r or 'new look' in r for r in rules) and any(clothing):
-        # No implicit A/B or named-character assignment from voice or pronouns.
-        result['appearance'] = dict(description=' · '.join(v for v in clothing if v), subjectId='unattributed')
+    effect_apps = _effect_appearances(document)
+    appearance_rules = any('suspect description' in r or 'new look' in r for r in rules)
+    apps = []
+    if appearance_rules and effect_apps:
+        for eff in effect_apps:
+            desc = ''
+            if len(effect_apps) == 1 and any(clothing):
+                desc = ' · '.join(v for v in clothing if v)
+            if not desc:
+                desc = eff.get('description', '')
+            if desc:
+                entry = dict(subjectId=_normalize_subject_id(eff.get('subjectId')), description=desc)
+                if eff.get('attributes'):
+                    entry['attributes'] = eff['attributes']
+                apps.append(entry)
+    elif appearance_rules and any(clothing):
+        desc = ' · '.join(v for v in clothing if v)
+        if desc:
+            apps.append(dict(subjectId=_appearance_subject(c, rules, effect_apps), description=desc))
+    if apps:
+        unique = {}
+        for entry in apps:
+            unique[_normalize_subject_id(entry['subjectId'])] = entry
+        apps = list(unique.values())
+        result['appearances'] = apps
+        # Keep the legacy single row for older runtimes; multi-subject readers use appearances.
+        result['appearance'] = dict(apps[0])
 
     deployment = _effect_deployment(document)
     if deployment is None:
@@ -626,7 +739,7 @@ class PoliceState:
         if self.phase == 'heat' and raw_phase and not raw_phase.startswith('heat'):
             self.status.clear()
         for k, v in delta.items():
-            if k not in ('clear', 'deployment', 'identity', 'clothing'):
+            if k not in ('clear', 'deployment', 'identity', 'clothing', 'appearances'):
                 if k == 'majorEvent':
                     # 同一件事（同一个标签）只弹一次，免得调度反复喊“正在赶来”时红条一直重播
                     if (self.status.get('majorEvent') or {}).get('label') == v.get('label'):
@@ -634,6 +747,12 @@ class PoliceState:
                 self.status[k] = self._mobility(v, stamp) if k == 'mobility' else dict(v, updatedAt=stamp)
         if 'clothing' in delta:
             self.status['clothing'] = merge_clothing(self.status.get('clothing'), delta['clothing'], stamp, report.get('subject_id'))
+        if 'appearances' in delta:
+            merged = merge_appearances(self.status.get('appearances'), delta['appearances'], stamp)
+            if merged:
+                self.status['appearances'] = merged
+                if 'appearance' not in delta:
+                    self.status['appearance'] = deepcopy(merged[-1])
         if 'deployment' in delta:
             item = dict(delta['deployment'], updatedAt=stamp, assetId=report.get('asset_id',''))
             old = self.status.get('deployments', [])

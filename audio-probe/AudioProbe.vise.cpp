@@ -1345,6 +1345,82 @@ static uint64_t callNative1(uint64_t hash, uint64_t arg) {
     return r ? r[0] : 0;
 }
 
+// ---- 只读警情 native 状态：先只写 AudioProbe.state 和日志，不参与过滤/卡片 ----
+struct LawNativeState {
+    int wanted;
+    int score;
+    float seen;
+    int found;
+    int incident;
+    int arrested;
+    uint32_t dispatch;
+    int witnesses;
+    uint32_t ok;
+};
+static LawNativeState g_lawNative{};
+static const uint32_t LAW_OK_WANTED = 1u;
+static const uint32_t LAW_OK_SCORE = 2u;
+static const uint32_t LAW_OK_SEEN = 4u;
+static const uint32_t LAW_OK_FOUND = 8u;
+static const uint32_t LAW_OK_INCIDENT = 16u;
+static const uint32_t LAW_OK_ARRESTED = 32u;
+static const uint32_t LAW_OK_DISPATCH = 64u;
+static const uint32_t LAW_OK_WITNESSES = 128u;
+
+static uint64_t* callLawNative(uint64_t hash, uint64_t a0, uint64_t a1,
+                               uint64_t a2, uint64_t a3, int count) {
+    nativeInit(hash);
+    uint64_t args[4] = { a0, a1, a2, a3 };
+    for (int i = 0; i < count; ++i) nativePush64(args[i]);
+    return nativeCall();
+}
+
+static bool lawStateEqual(const LawNativeState& a, const LawNativeState& b) {
+    bool seenSame = (a.seen != a.seen && b.seen != b.seen) || a.seen == b.seen;
+    return a.wanted == b.wanted && a.score == b.score &&
+           seenSame &&
+           a.found == b.found && a.incident == b.incident &&
+           a.arrested == b.arrested && a.dispatch == b.dispatch &&
+           a.witnesses == b.witnesses && a.ok == b.ok;
+}
+
+static void pollLawNative(uint64_t pedLo, uint64_t pedHi, uint64_t tick) {
+    LawNativeState n{};
+    if (pedLo || pedHi) {
+        uint64_t* r = nullptr;
+        // 参数签名按 ViceHook 0.9.0 静态 native 表：e 为实体（pedLo,pedHi 两槽）。
+        r = callLawNative(0xF6740262543ACD06ULL, pedLo, pedHi, 0, 0, 2);
+        if (r) { n.wanted = (int)(int32_t)(uint32_t)r[0]; n.ok |= LAW_OK_WANTED; }
+        r = callLawNative(0xB7E09B7422A029FEULL, pedLo, pedHi, 0, 0, 2);
+        if (r) { n.score = (int)(int32_t)(uint32_t)r[0]; n.ok |= LAW_OK_SCORE; }
+        r = callLawNative(0xE206F7AA8E825DD7ULL, pedLo, pedHi, 0, 1, 4);
+        if (r) { memcpy(&n.seen, &r[0], 4); n.ok |= LAW_OK_SEEN; }
+        r = callLawNative(0xAD75FD1766BA5C1DULL, pedLo, pedHi, 0, 1, 4);
+        if (r) { n.found = r[0] ? 1 : 0; n.ok |= LAW_OK_FOUND; }
+        r = callLawNative(0xEA75345552BFE39CULL, pedLo, pedHi, 0, 1, 4);
+        if (r) { n.incident = r[0] ? 1 : 0; n.ok |= LAW_OK_INCIDENT; }
+        r = callLawNative(0xBA0129776F5F60C5ULL, pedLo, pedHi, 0, 0, 2);
+        if (r) { n.arrested = (int)(int32_t)(uint32_t)r[0]; n.ok |= LAW_OK_ARRESTED; }
+        r = callLawNative(0xEBE3619BEB718537ULL, pedLo, pedHi, 0, 1, 4);
+        if (r) { n.dispatch = (uint32_t)r[0]; n.ok |= LAW_OK_DISPATCH; }
+        r = callLawNative(0xD7790B74961E7E88ULL, pedLo, pedHi, 0, 0, 2);
+        if (r) { n.witnesses = r[0] ? 1 : 0; n.ok |= LAW_OK_WITNESSES; }
+    }
+    g_lawNative = n;
+    static LawNativeState last{};
+    static bool logged = false;
+    static uint64_t lastLogTick = 0;
+    if (!logged || !lawStateEqual(n, last) || tick - lastLogTick >= 40) {
+        float seenOut = ((n.ok & LAW_OK_SEEN) && n.seen == n.seen && fabsf(n.seen) < 1e9f) ? n.seen : -1.0f;
+        logLine("LAWNATIVE tick=%llu ok=%u wanted=%d score=%d seen=%.2f found=%d incident=%d arrested=%d dispatch=%08x witnesses=%d",
+                (unsigned long long)tick, n.ok, n.wanted, n.score, seenOut, n.found, n.incident,
+                n.arrested, n.dispatch, n.witnesses);
+        last = n;
+        logged = true;
+        lastLogTick = tick;
+    }
+}
+
 static wchar_t g_statePath[MAX_PATH];
 static wchar_t g_stateTmp[MAX_PATH];
 static void initStatePaths() {
@@ -1398,7 +1474,15 @@ static void writeState(uint32_t ns, uint32_t track, float clock, float length,
                     ch, w.stream, w.signature, w.lastPos, (unsigned long long)w.lastTick);
             firstPlay = false;
         }
-        fputs("]}\n", f);
+        fputs("],\"native\":{", f);
+        float seenOut = ((g_lawNative.ok & LAW_OK_SEEN) && g_lawNative.seen == g_lawNative.seen &&
+                         fabsf(g_lawNative.seen) < 1e9f) ? g_lawNative.seen : -1.0f;
+        fprintf(f, "\"ok\":%u,\"wanted\":%d,\"score\":%d,\"seen\":%.2f,\"found\":%d,"
+                   "\"incident\":%d,\"arrested\":%d,\"dispatch\":%u,\"witnesses\":%d",
+                g_lawNative.ok, g_lawNative.wanted, g_lawNative.score, seenOut,
+                g_lawNative.found, g_lawNative.incident, g_lawNative.arrested,
+                g_lawNative.dispatch, g_lawNative.witnesses);
+        fputs("}}\n", f);
         fclose(f);
         MoveFileExW(g_stateTmp, g_statePath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     }
@@ -1899,6 +1983,7 @@ static void scriptMain() {
         nativeInit(N_PLAYER_PED);
         uint64_t* pr = nativeCall();
         uint64_t pedLo = pr ? pr[0] : 0, pedHi = pr ? pr[1] : 0;
+        pollLawNative(pedLo, pedHi, tick);
         // 玩家坐标：原生 GET_ENTITY_COORDS(PLAYER_PED_ID, true)（SDK verified-medium）
         if (pedLo || pedHi) {
             nativeInit(0x6C660BB25792A0F9ULL);
@@ -2183,7 +2268,7 @@ static void VISE_CALL viseScriptEntry(void*) {
 }
 
 static const char kVisePluginName[] = "GtaSub AudioProbe";
-static const char kVisePluginVersion[] = "1.6.8";
+static const char kVisePluginVersion[] = "1.6.9";
 static const char kVisePluginAuthor[] = "GtaSub";
 
 VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {

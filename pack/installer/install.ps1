@@ -64,6 +64,41 @@ function Get-LocalAppDataDir {
     return $null
 }
 
+function Test-CoroqTarget([string]$Dir) {
+    if (-not $Dir) { return $false }
+    try { $full = [IO.Path]::GetFullPath($Dir).TrimEnd('\') } catch { return $false }
+    $leaf = Split-Path -Leaf $full
+    $parent = Split-Path -Parent $full
+    $parentLeaf = Split-Path -Leaf $parent
+    if ($leaf -ieq 'Coroq') { return $true }
+    if ($parentLeaf -ieq 'Coroq' -and $leaf -match '^(?i:mods|plugins)$') { return $true }
+    if ($full -match '(?i)\\Coroq(\\|$)') { return $true }
+    $hit = Get-ChildItem -LiteralPath $full -Filter 'coroq*' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($hit) { return $true }
+    return $false
+}
+
+function Get-CoroqHintMessage {
+    return @'
+Coroq 启动器不能直接加载 GtaSub.asi，这个安装器不会往 Coroq 目录里硬装。
+
+Coroq 玩家请按下面步骤手动安装：
+1. 在网盘共享目录下载 ViceHook.dll（0.33.2 或更新版本）。
+2. 新建一个文件夹（例如 D:\GtaSub-Coroq），把 ViceHook.dll、GtaSub.asi 和 GtaSub 文件夹放到同一层。
+   安装包 GtaSub 文件夹里的 GtaSub.asi 要复制一份放到这一层，GtaSub 文件夹也整个放这一层。
+3. 打开 Coroq，在 Mods 页点 Add a mod…，选择 ViceHook.dll（不要选 GtaSub.asi）。
+4. 启动游戏，GtaSub 会由 ViceHook 加载。
+
+注意：不要把 GtaSub.asi 直接拖进 Coroq 的 Mods 页，Coroq 不会加载它。
+'@
+}
+
+function Assert-NotCoroqTarget([string]$Dir) {
+    if (Test-CoroqTarget $Dir) {
+        throw (Get-CoroqHintMessage)
+    }
+}
+
 function Get-LauncherConfig([string]$Root) {
     $result = @{ CustomModsDir = ''; DisableNativeMods = $false }
     $cfg = Join-Path $Root 'launcher-config.json'
@@ -314,6 +349,7 @@ function Resolve-ViseTargets([string]$Selected) {
         throw ("目录不存在: {0}" -f $Selected)
     }
     $dir = (Resolve-Path -LiteralPath $Selected).Path
+    Assert-NotCoroqTarget $dir
     $runnerRoot = Get-ViseRunnerDir $dir
     if (-not $runnerRoot) {
         throw "没检测到 VISE 加载器（运行器 exe 旁应有 plugins、xinput1_4.dll 或 vise_core.dll / vise.ini）。请选择启动器文件夹，安装器会自动判断它用的是 VISE 还是原生 mods。"
@@ -332,6 +368,7 @@ function Resolve-NativeTargets([string]$Selected) {
         throw ("目录不存在: {0}" -f $Selected)
     }
     $dir = (Resolve-Path -LiteralPath $Selected).Path
+    Assert-NotCoroqTarget $dir
     $leaf = Split-Path -Leaf $dir
 
     if ($leaf -ieq 'plugins') {
@@ -488,6 +525,7 @@ function Resolve-AutoTarget([string]$Selected) {
         throw ("目录不存在: {0}" -f $Selected)
     }
     $dir = (Resolve-Path -LiteralPath $Selected).Path
+    Assert-NotCoroqTarget $dir
     $leaf = Split-Path -Leaf $dir
 
     if ($leaf -ieq 'plugins') {
@@ -638,12 +676,28 @@ function Set-GuiFolder([string]$Folder) {
         $script:GuiInstallBtn.ForeColor = [System.Drawing.Color]::White
         $script:GuiInstallBtn.Enabled = $true
     } catch {
-        $script:GuiLoaderLabel.Text = ('未识别：' + $_.Exception.Message)
-        $script:GuiLoaderLabel.ForeColor = [System.Drawing.Color]::FromArgb(190, 40, 40)
-        $script:GuiTargetLabel.Text = '安装目标：—'
+        $errMsg = $_.Exception.Message
+        if ($errMsg.StartsWith('Coroq 启动器')) {
+            $script:GuiLoaderLabel.Text = '检测到 Coroq 启动器：不能直接安装 GtaSub.asi，请看下方提示'
+            $script:GuiLoaderLabel.ForeColor = [System.Drawing.Color]::FromArgb(190, 110, 0)
+            $script:GuiTargetLabel.Text = '安装目标：—（Coroq 需按提示手动安装 ViceHook）'
+            Append-GuiLog ('[提示] ' + $errMsg)
+            try {
+                [System.Windows.Forms.MessageBox]::Show(
+                    $errMsg,
+                    'Coroq 启动器安装提示',
+                    [System.Windows.Forms.MessageBoxButtons]::OK,
+                    [System.Windows.Forms.MessageBoxIcon]::Information
+                ) | Out-Null
+            } catch {}
+        } else {
+            $script:GuiLoaderLabel.Text = ('未识别：' + $errMsg)
+            $script:GuiLoaderLabel.ForeColor = [System.Drawing.Color]::FromArgb(190, 40, 40)
+            $script:GuiTargetLabel.Text = '安装目标：—'
+            Append-GuiLog ('[提示] ' + $errMsg)
+        }
         $script:GuiInstallBtn.Enabled = $false
         $script:GuiInstallBtn.BackColor = [System.Drawing.Color]::FromArgb(176, 182, 190)
-        Append-GuiLog ('[提示] ' + $_.Exception.Message)
     }
 }
 
@@ -720,7 +774,7 @@ function Show-InstallerGui([string]$InitialTarget) {
     $btnChoose.Cursor = [System.Windows.Forms.Cursors]::Hand
 
     $lblHint = New-Object System.Windows.Forms.Label
-    $lblHint.Text = "支持 VODKA、LarpCity / LARP、VIctory、Darner 等启动器。`r`n安装器会按启动器实际加载方式（VISE 或 ViceHook / 原生 mods）自动安装。"
+    $lblHint.Text = "支持 VODKA、LarpCity / LARP、VIctory、Darner 等启动器。`r`nCoroq 用户选中 Coroq 文件夹时会弹出 ViceHook 手动安装提示；安装器会按实际加载方式自动安装。"
     $lblHint.Font = $fontSub
     $lblHint.ForeColor = [System.Drawing.Color]::FromArgb(105, 112, 124)
     $lblHint.AutoSize = $false
