@@ -138,6 +138,10 @@ def is_short_line(text):
 # catalog Category: NPC=0 OFFICER=1 CENTRAL=2 HELI=3 AVIATION=4 OFFICER_RADIO=5
 POLICE_KINDS = {1, 2, 3, 4, 5}
 ROLE_BY_KIND = {1: 'officer', 5: 'officer', 2: 'dispatcher', 3: 'air_dispatch', 4: 'air_dispatch'}
+POLICE_DISPATCH_KINDS = {2, 3, 4, 5}  # 调度中心/空中/警员电台：真实警频，必须放行
+POLICE_NEAR_DIST = 35.0  # 米：无警情时的现场警员语音，超过这个距离视为背景闲聊
+POLICE_ACTIVE_MAX_DIST = 100.0  # 米：真实调度窗口内，超过这个距离的警员语音仍听不到，按背景处理
+POLICE_DISPATCH_HOLD_SECONDS = 45.0  # 秒：一次真实调度/警频后，这段时间内允许较远的现场警员语音
 # 警频纯应答/回执短句（整句只说“收到/明白/好的/Copy that”这类）不出字幕；
 # 必须整句都是回执才算，带后续内容的（“收到，正在前往现场”）照常出字幕。
 _ACK_TOKEN = (
@@ -232,6 +236,7 @@ class ProbeSpeech:
         except Exception:
             self.cat = None
         self._bank_size_map = {}
+        self._bank_key_map = {}
         if self.cat is not None:
             try:
                 off = self.cat.banks_off
@@ -240,6 +245,7 @@ class ProbeSpeech:
                 for bi in range(self.cat.banks_n):
                     b = struct.unpack_from('<8I', view, off + 40 * bi)
                     cnt, base = b[0], b[7]
+                    self._bank_key_map.setdefault(tuple(b[:7]), []).append(bi)
                     if cnt <= 0 or base + cnt > self.cat.slots_n:
                         continue
                     first = self.cat.entry(slots_off, base)[1]
@@ -249,6 +255,7 @@ class ProbeSpeech:
                         self._bank_size_map.setdefault((b[0], b[1], b[2]), []).append(bi)
             except Exception:
                 self._bank_size_map = {}
+                self._bank_key_map = {}
         self._offset = None
         self._last_seq = 0
         self._probe_tick = None
@@ -256,6 +263,7 @@ class ProbeSpeech:
         self._lookup_partial = b''
         self._lookup_seen = {}
         self._audio_seen = {}
+        self._police_dispatch_until = 0.0
         self._pending_lookup = {}
         self._police_starts = []
         self._partial = b''
@@ -268,6 +276,7 @@ class ProbeSpeech:
         self._radio_stream_stations = None
         self._radio_meta = None
         self._radio_state_key = None
+        self._radio_state_data = {}
         self._radio_st_name = None
         self._radio_last_st = None
         self._radio_switched = False
@@ -503,13 +512,18 @@ class ProbeSpeech:
             hdr = item.get('h')
             if not isinstance(hdr, list) or len(hdr) < 5:
                 return None
-            sig = (int(hdr[2]) & 0xffffffff, int(hdr[3]) & 0xffffffff, int(hdr[4]) & 0xffffffff)
+            banks = None
+            if len(hdr) >= 10:
+                key7 = tuple(int(hdr[k]) & 0xffffffff for k in (2, 3, 4, 6, 7, 8, 9))
+                banks = self._bank_key_map.get(key7) if self._bank_key_map else None
+            if not banks:
+                sig = (int(hdr[2]) & 0xffffffff, int(hdr[3]) & 0xffffffff, int(hdr[4]) & 0xffffffff)
+                banks = self._bank_size_map.get(sig)
             h = int(item.get('hash') or 0) & STREAM_MASK
         except (TypeError, ValueError):
             return None
         if not h:
             return None
-        banks = self._bank_size_map.get(sig)
         if not banks:
             return None
         try:
@@ -553,6 +567,10 @@ class ProbeSpeech:
             if not isinstance(hdr, list) or len(hdr) < 5:
                 return
             h2, h3, h4 = int(hdr[2]) & 0xffffffff, int(hdr[3]) & 0xffffffff, int(hdr[4]) & 0xffffffff
+            if len(hdr) >= 10:
+                kmid, klast, ke1, ke2 = (int(hdr[k]) & 0xffffffff for k in (6, 7, 8, 9))
+            else:
+                kmid = klast = ke1 = ke2 = 0
             h = int(item.get('hash') or 0) & STREAM_MASK
             idx = int(item.get('idx') or 0)
         except (TypeError, ValueError):
@@ -561,10 +579,10 @@ class ProbeSpeech:
             return
         ev = item.get('ev')
         now = time.perf_counter()
+        key = (h2, h3, h4, kmid, klast, ke1, ke2, h, idx)
         # 新协议：lookup 只登记待确认；AudioProbe 扫描到调度音频库真正占用出声通道后才写 play。
         # 旧格式（无 ev、无 act 或旧 rva 格式）不直接出字幕，避免再次被后台预读误触发。
         if ev == 'lookup':
-            key = (h2, h3, h4, h, idx)
             resolved = self._resolve_lookup_text(item)
             if resolved is not None:
                 self._pending_lookup[key] = (now, resolved)
@@ -574,7 +592,6 @@ class ProbeSpeech:
             return
         if ev != 'play':
             return
-        key = (h2, h3, h4, h, idx)
         pending = self._pending_lookup.pop(key, None)
         if pending is not None and now - pending[0] <= 600.0:
             kind, cues, addr, audio_id = pending[1]
@@ -604,6 +621,7 @@ class ProbeSpeech:
             dist=None, gid=None, ack=is_police_ack(cues),
             dispatch=True))
         if kind in POLICE_KINDS:
+            self._police_dispatch_until = max(self._police_dispatch_until, start + POLICE_DISPATCH_HOLD_SECONDS)
             self._police_starts.append(dict(
                 audio_id=audio_id, kind=kind, start=start,
                 occurrence='lookup:%08x:%d' % (addr, int(start * 1000)),
@@ -619,20 +637,38 @@ class ProbeSpeech:
             self._radio_meta = {}
         return self._radio_meta
 
-    def _current_station_name(self):
-        """当前玩家所选电台名；所有电台流同时存在时，靠电台名把主持人台词限定在当前台。"""
+    def _radio_snapshot(self):
+        """按 AudioProbe.state 的 mtime 缓存读取电台状态。"""
         try:
             st = self.state_path.stat()
             key = (st.st_mtime_ns, st.st_size)
             if key != self._radio_state_key:
                 self._radio_state_key = key
                 data = json.loads(self.state_path.read_text('utf-8'))
-                ns = int(data.get('ns') or 0)
+                self._radio_state_data = data if isinstance(data, dict) else {}
+                ns = int(self._radio_state_data.get('ns') or 0)
                 meta = self._radio_metadata() or {}
                 ent = (meta.get('stations') or {}).get('%08x' % ns) or {}
                 self._radio_st_name = ent.get('name') if isinstance(ent, dict) else None
         except Exception:
             pass
+        return self._radio_state_data or {}
+
+    def _radio_playing(self):
+        """电台是否真的在出声。
+
+        开车但没开电台时，游戏仍会把车辆默认台号写进 ns，并且该台的语音钩子
+        仍会上报（dist=-1）；只有 started=1 才代表车内电台或步行耳机真的在播。
+        """
+        try:
+            return bool(int(self._radio_snapshot().get('started') or 0))
+        except (TypeError, ValueError):
+            return False
+
+    def _current_station_name(self):
+        """当前玩家所选电台名；所有电台流同时存在时，靠电台名把主持人台词限定在当前台。"""
+        if not self._radio_playing():
+            return None
         return self._radio_st_name
 
     def _ensure_radio_cues(self):
@@ -733,6 +769,8 @@ class ProbeSpeech:
 
     def _radio_event(self, item):
         """语音钩子里的非空间化电台语音：query 低 29 位就是电台音频流号。"""
+        if not self._radio_playing():
+            return False
         try:
             query = int(item.get('query') or 0)
         except (TypeError, ValueError):
@@ -834,6 +872,10 @@ class ProbeSpeech:
 
     def radio_caption(self, now_us=None):
         """当前正在播报的电台主持人短句，直接进电台主字幕车道。"""
+        if not self._radio_playing():
+            self._radio_events = []
+            self._radio_pending = []
+            return None
         now = time.perf_counter()
         cur_st = self._current_station_name()
         if cur_st:
@@ -887,6 +929,19 @@ class ProbeSpeech:
                         confidence=1.0, voice='', view='', speaker_role='',
                         source_text=src, translated_text=zh)
         return None
+
+    def _police_kind1_allowed(self, dist, now):
+        """kind=1 警员语音是否放行。
+
+        非空间化（dist=-1）的警员语音都是警局广播/巡逻闲聊，任何时候都不出字幕；
+        有坐标的只放行现场附近：平时 <= POLICE_NEAR_DIST，真实调度窗口内放宽到
+        POLICE_ACTIVE_MAX_DIST，但仍要能听见（100 米外仍按背景处理）。
+        """
+        if dist is None:
+            return False
+        if dist <= POLICE_NEAR_DIST:
+            return True
+        return now <= self._police_dispatch_until and dist <= POLICE_ACTIVE_MAX_DIST
 
     def _add_event(self, item):
         evt = str(item.get('event') or '')
@@ -1019,6 +1074,17 @@ class ProbeSpeech:
             gid = self._assign_group(voice_out, pos, dist)
             gdist = ev_dist0
         start = time.perf_counter()
+        if kind in POLICE_KINDS:
+            if kind in POLICE_DISPATCH_KINDS:
+                # 真实调度/电台警频：放行，并开启一小段“当前有警情”的窗口。
+                self._police_dispatch_until = max(self._police_dispatch_until, start + POLICE_DISPATCH_HOLD_SECONDS)
+            else:
+                # kind=1 是警员语音：探针里混进了大量非空间化（dist=-1）的警局广播/巡逻闲聊，
+                # 以及几十到几百米外、玩家根本听不到的背景警员语音；没有真实调度/电台声时，
+                # 只放行玩家附近（<= POLICE_NEAR_DIST）的现场警员语音。真实出警期间由上面的
+                # 窗口放宽到 POLICE_ACTIVE_MAX_DIST，但 dist=-1 和更远的语音始终丢弃。
+                if not self._police_kind1_allowed(dist, start):
+                    return
         if kind in POLICE_KINDS and audio_id:
             shared = self._audio_seen.get(audio_id)
             if shared is not None and start - shared < 5.0:

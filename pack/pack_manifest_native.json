@@ -2,8 +2,10 @@
   "edition": "native",
   "label": "原生版（ViceHook / AudioProbe，纯探针精简）",
   "output_prefix": "GtaSub_native",
-  "exe_src": "native\\GtaSubNative.exe",
+  "version_src": "E:\\xl\\GtaSub-Native\\native\\GtaSubNative.cs",
+  "exe_src": "E:\\xl\\GtaSub-Native\\bin\\GtaSubNative.exe",
   "exe_dst": "GtaSubNative.exe",
+  "gamesub_src": "E:\\xl\\VODKA\\mods\\GtaSub\\GameSub",
   "gameSub_include": [
     "app",
     "ui",
@@ -32,6 +34,10 @@
     {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\libs.keep", "dst": "GameSub\\libs\\.keep"},
     {"src": "E:\\xl\\GtaSub\\tools\\native_assets\\speaker_keys.json", "dst": "GameSub\\npc\\speaker_keys.json"}
   ],
+  "root_files": [
+    {"src": "E:\\xl\\GtaSub-Native\\pack\\installer\\安装.exe", "dst": "安装.exe"},
+    {"src": "E:\\xl\\GtaSub-Native\\pack\\installer\\install.ps1", "dst": "install.ps1"}
+  ],
   "require_files": [
     "GameSub\\native.mode",
     "GameSub\\music\\tracks.sqlite",
@@ -40,6 +46,10 @@
     "GameSub\\radio\\subtitles.zh-Hans.sqlite",
     "GameSub\\runtime\\_ssl.pyd",
     "GameSub\\runtime\\pythonw.exe"
+  ],
+  "require_root_files": [
+    "安装.exe",
+    "install.ps1"
   ],
   "gameSub_fallback_include": [
     "runtime/_ssl.pyd",

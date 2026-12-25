@@ -826,7 +826,8 @@ static bool channelCursorPlaying(uintptr_t base, unsigned ch, uint32_t* posOut, 
 }
 
 // 通道对象只被解码/预读占用时（+0x24=0x100, +0x60=NULL, +0x08=-1）不会真正出声；
-// 被语音播放系统接管后 +0x24 置 0x10000，+0x60 指向绑定对象，+0x08 分配句柄。
+// 被语音播放系统接管后 +0x24 置 0x10000，实际出声也可能是 0x20100/0x40100，
+// 同时 +0x60 指向绑定对象、+0x08 分配句柄（游标推进由调用方二次确认）。
 // 调度字幕必须等通道进入“已绑定播放”状态才确认，避免后台预读误报。
 static bool channelVoiceBound(uintptr_t obj, uint32_t* stateOut = nullptr) {
     uint64_t link = 0, owner = 0;
@@ -836,7 +837,7 @@ static bool channelVoiceBound(uintptr_t obj, uint32_t* stateOut = nullptr) {
         !ReadProcessMemory(GetCurrentProcess(), (const void*)(obj + 0x60), &owner, sizeof owner, nullptr))
         return false;
     if (stateOut) *stateOut = state;
-    return (uint16_t)(link & 0xffff) != 0xffff && (state & 0x10000u) != 0 && owner != 0;
+    return (uint16_t)(link & 0xffff) != 0xffff && (state & 0x70000u) != 0 && owner != 0;
 }
 
 static bool dispatchActiveInWavePool(const uint32_t* header, uint32_t h2, uint32_t h3, uint32_t h4) {
@@ -880,9 +881,29 @@ static bool dispatchActiveInWavePool(const uint32_t* header, uint32_t h2, uint32
     return false;
 }
 
+// 读取音频库目录头的完整强签名：count,size,values[0],values[mid],values[last],after1,after2。
+// 部分新警员库的 (count,size,minHash) 完全相同，必须用后四项区分。
+static bool readBankKey(const void* header, uint32_t out[7]) {
+    if (!header || !out) return false;
+    uint32_t head[4]{};
+    if (!safeReadRaw(header, head, sizeof head)) return false;
+    uint32_t count = head[2], size = head[3];
+    if (!count || count > 65535 || size < 24 + count * 4) return false;
+    const uint8_t* p = (const uint8_t*)header;
+    uint32_t v0 = 0, vmid = 0, vlast = 0, extra1 = 0, extra2 = 0;
+    if (!safeReadRaw(p + 16, &v0, sizeof v0) ||
+        !safeReadRaw(p + 16 + (size_t)(count / 2) * 4, &vmid, sizeof vmid) ||
+        !safeReadRaw(p + 16 + (size_t)(count - 1) * 4, &vlast, sizeof vlast) ||
+        !safeReadRaw(p + 16 + (size_t)count * 4, &extra1, sizeof extra1) ||
+        !safeReadRaw(p + 16 + (size_t)count * 4 + 4, &extra2, sizeof extra2)) return false;
+    out[0] = count; out[1] = size; out[2] = v0; out[3] = vmid; out[4] = vlast;
+    out[5] = extra1; out[6] = extra2;
+    return true;
+}
+
 // 后台 lookup 可能只是预读；只有扫描到该调度音频库真正占用了出声通道，才写 play 确认给 Python。
 struct PendingDispatch {
-    uint32_t h2, h3, h4, hash;
+    uint32_t h2, h3, h4, kmid, klast, ke1, ke2, hash;
     int idx;
     LONG tick;
     bool used;
@@ -893,17 +914,25 @@ static volatile LONG g_pendingDispatchSeq = 0;
 static void rememberDispatchLookup(const uint32_t* bh, uint32_t hash, int idx, LONG tick) {
     EnterCriticalSection(&g_logLock);
     LONG slot = InterlockedIncrement(&g_pendingDispatchSeq) & 255;
-    g_pendingDispatch[slot] = PendingDispatch{bh[2], bh[3], bh[4], hash, idx, tick, false};
+    g_pendingDispatch[slot] = PendingDispatch{bh[2], bh[3], bh[4], bh[6], bh[7], bh[8], bh[9], hash, idx, tick, false};
     LeaveCriticalSection(&g_logLock);
 }
 
-static bool takePendingDispatch(uint32_t h2, uint32_t h3, uint32_t h4, LONG tick, PendingDispatch* out) {
+static bool takePendingDispatch(const uint32_t* bh, LONG tick, PendingDispatch* out) {
     EnterCriticalSection(&g_logLock);
+    uint32_t h2 = bh[2], h3 = bh[3], h4 = bh[4];
+    uint32_t kmid = bh[6], klast = bh[7], ke1 = bh[8], ke2 = bh[9];
+    bool wantFull = (kmid || klast || ke1 || ke2);
     int best = -1;
     LONG bestScore = -1;
     for (int i = 0; i < 256; ++i) {
         const PendingDispatch& p = g_pendingDispatch[i];
         if (p.used || !p.hash || p.h2 != h2 || p.h3 != h3 || p.h4 != h4) continue;
+        bool pFull = (p.kmid || p.klast || p.ke1 || p.ke2);
+        if (wantFull || pFull) {
+            if (!wantFull || !pFull || p.kmid != kmid || p.klast != klast ||
+                p.ke1 != ke1 || p.ke2 != ke2) continue;
+        }
         LONG age = tick - p.tick;
         if (age < 0 || age > 1200) continue; // 10 分钟内的预读记录都保留关联可能
         LONG score = 1200 - age;
@@ -933,7 +962,7 @@ static bool hasPendingDispatch(LONG tick) {
     return found;
 }
 
-struct LookupSeen { uint32_t h0, h2, h3, h4, hash; int idx; LONG tick; };
+struct LookupSeen { uint32_t h0, h2, h3, h4, kmid, klast, ke1, ke2, hash; int idx; LONG tick; };
 static LookupSeen g_blSeen[2048]{};
 static LONG g_blNext = 0;
 static volatile LONG g_blLogged = 0;
@@ -951,7 +980,9 @@ static bool appendLookupLog(const uint32_t* h, uint32_t hash, int idx, bool acti
     bool recent = false;
     for (LONG i = 0; i < cnt; ++i) {
         LookupSeen& s = g_blSeen[i];
-        if (s.h0 == h[0] && s.h2 == h[2] && s.h3 == h[3] && s.h4 == h[4] && s.hash == hash && s.idx == idx) {
+        if (s.h0 == h[0] && s.h2 == h[2] && s.h3 == h[3] && s.h4 == h[4] &&
+            s.kmid == h[6] && s.klast == h[7] && s.ke1 == h[8] && s.ke2 == h[9] &&
+            s.hash == hash && s.idx == idx) {
             recent = (tk - s.tick) <= 4;
             s.tick = tk;
             break;
@@ -959,12 +990,13 @@ static bool appendLookupLog(const uint32_t* h, uint32_t hash, int idx, bool acti
     }
     if (!recent) {
         LONG slot = g_blNext & 2047;
-        g_blSeen[slot] = LookupSeen{h[0], h[2], h[3], h[4], hash, idx, tk};
+        g_blSeen[slot] = LookupSeen{h[0], h[2], h[3], h[4], h[6], h[7], h[8], h[9], hash, idx, tk};
         g_blNext++;
         FILE* f = nullptr;
         if (_wfopen_s(&f, path, L"ab") == 0 && f) {
-            fprintf(f, "{\"ev\":\"lookup\",\"tick\":%ld,\"h\":[%u,%u,%u,%u,%u,%u],\"hash\":%u,\"idx\":%d,\"act\":%d,\"rva\":%u}\n",
-                    tk, h[0], h[1], h[2], h[3], h[4], h[5], hash, idx, active ? 1 : 0, callerRva);
+            fprintf(f, "{\"ev\":\"lookup\",\"tick\":%ld,\"h\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u],\"hash\":%u,\"idx\":%d,\"act\":%d,\"rva\":%u}\n",
+                    tk, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9],
+                    hash, idx, active ? 1 : 0, callerRva);
             fclose(f);
             InterlockedIncrement(&g_blLogged);
             wrote = true;
@@ -986,9 +1018,9 @@ static void appendDispatchPlayLog(const uint32_t* bh, const PendingDispatch& p, 
     EnterCriticalSection(&g_logLock);
     FILE* f = nullptr;
     if (_wfopen_s(&f, path, L"ab") == 0 && f) {
-        fprintf(f, "{\"ev\":\"play\",\"tick\":%ld,\"h\":[%u,%u,%u,%u,%u,%u],\"hash\":%u,\"idx\":%d,"
+        fprintf(f, "{\"ev\":\"play\",\"tick\":%ld,\"h\":[%u,%u,%u,%u,%u,%u,%u,%u,%u,%u],\"hash\":%u,\"idx\":%d,"
                    "\"ch\":%u,\"cbank\":%u,\"cidx\":%u,\"pos\":%u,\"rate\":%u,\"chn\":%u,\"age\":%ld,\"st\":%u}\n",
-                tick, bh[0], bh[1], bh[2], bh[3], bh[4], bh[5], p.hash, p.idx,
+                tick, bh[0], bh[1], bh[2], bh[3], bh[4], bh[5], bh[6], bh[7], bh[8], bh[9], p.hash, p.idx,
                 ch, pairBank, pairIdx, pos, rate, chn, age, objState);
         fclose(f);
     }
@@ -1008,8 +1040,14 @@ static int __cdecl lookupDetour(const uint32_t* header, const uint32_t* entries,
                            ? (uint32_t)(ret - g_gameBase) : 0;
         bool active = dispatchActiveInWavePool(header, h[2], h[3], h[4]);
         LONG tk = InterlockedCompareExchange(&g_probeTick, 0, 0);
-        if (appendLookupLog(h, hash, result, active, rva))
-            rememberDispatchLookup(h, hash, result, tk);
+        uint32_t dh[10]{};
+        memcpy(dh, h, 6 * sizeof(uint32_t));
+        uint32_t key[7]{};
+        if (readBankKey(header, key)) {
+            dh[6] = key[3]; dh[7] = key[4]; dh[8] = key[5]; dh[9] = key[6];
+        }
+        if (appendLookupLog(dh, hash, result, active, rva))
+            rememberDispatchLookup(dh, hash, result, tk);
     }
     uint32_t h14[14]{};
     bool have14 = safeReadRaw(header, h14, sizeof h14);
@@ -1100,7 +1138,7 @@ static bool readMemRaw(uintptr_t addr, void* out, size_t len) {
 }
 
 struct DispatchWatch {
-    uint32_t h2 = 0, h3 = 0, h4 = 0, lastPos = 0;
+    uint32_t h2 = 0, h3 = 0, h4 = 0, kmid = 0, klast = 0, ke1 = 0, ke2 = 0, lastPos = 0;
     uint16_t bank = 0xFFFF, idx = 0;
     bool active = false;
     bool confirmed = false;
@@ -1140,9 +1178,13 @@ static void scanDispatchChannels(uintptr_t base, LONG tick) {
             !readMemRaw(resource + 0x30, &directory, sizeof directory) || !directory) {
             g_dispWatch[ch].active = false; continue;
         }
-        uint32_t bh[6]{};
-        if (!readMemRaw(directory, bh, sizeof bh) || bh[0] != 0x54414441) {
+        uint32_t bh[10]{};
+        if (!readMemRaw(directory, bh, 6 * sizeof(uint32_t)) || bh[0] != 0x54414441) {
             g_dispWatch[ch].active = false; continue;
+        }
+        uint32_t bkey[7]{};
+        if (readBankKey((const void*)directory, bkey)) {
+            bh[6] = bkey[3]; bh[7] = bkey[4]; bh[8] = bkey[5]; bh[9] = bkey[6];
         }
         if (!isDispatchBankSig(bh[2], bh[3], bh[4])) {
             // 诊断：确认语音/普通音频是否也走这套通道池；每个签名只记一次，最多 80 条
@@ -1187,9 +1229,11 @@ static void scanDispatchChannels(uintptr_t base, LONG tick) {
         }
         DispatchWatch& w = g_dispWatch[ch];
         bool isNew = !w.active || w.bank != pair[0] || w.idx != pair[1] ||
-                     w.h2 != bh[2] || w.h3 != bh[3] || w.h4 != bh[4] || pos < w.lastPos;
+                     w.h2 != bh[2] || w.h3 != bh[3] || w.h4 != bh[4] ||
+                     w.kmid != bh[6] || w.klast != bh[7] || w.ke1 != bh[8] || w.ke2 != bh[9] ||
+                     pos < w.lastPos;
         if (isNew) {
-            w = DispatchWatch{bh[2], bh[3], bh[4], pos, pair[0], pair[1], true, false};
+            w = DispatchWatch{bh[2], bh[3], bh[4], bh[6], bh[7], bh[8], bh[9], pos, pair[0], pair[1], true, false};
         } else if (!w.confirmed) {
             // 只有游标在“已绑定”状态下继续前进才算真的在出声。
             // 后台预读/解码通道常见 0x100 -> 0x10100 后游标冻结在预读位置，不会出声。
@@ -1197,7 +1241,7 @@ static void scanDispatchChannels(uintptr_t base, LONG tick) {
                 w.lastPos = pos;
                 w.confirmed = true;
                 PendingDispatch p{};
-                if (takePendingDispatch(bh[2], bh[3], bh[4], tick, &p)) {
+                if (takePendingDispatch(bh, tick, &p)) {
                     appendDispatchPlayLog(bh, p, ch, pair[0], pair[1], pos, rate, chn, tick, tick - p.tick, objState);
                 } else {
                     logLine("DISPWAVE ch=%u bank=%u idx=%u hdr=%08x,%08x,%08x,%08x,%08x,%08x pos=%u rate=%u chn=%u tick=%ld",
@@ -2139,7 +2183,7 @@ static void VISE_CALL viseScriptEntry(void*) {
 }
 
 static const char kVisePluginName[] = "GtaSub AudioProbe";
-static const char kVisePluginVersion[] = "1.6.6";
+static const char kVisePluginVersion[] = "1.6.8";
 static const char kVisePluginAuthor[] = "GtaSub";
 
 VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {

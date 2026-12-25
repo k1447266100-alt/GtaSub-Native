@@ -1,48 +1,50 @@
 ====================================
-GtaSub 原生版 / 原生精简版 · 安装步骤
+GtaSub 原生版 · 安装说明
 ====================================
 
-解压后整个 GtaSub 文件夹里应该能看到：
-    GtaSubNative.exe
-    GtaSub.asi
-    GameSub\
+解压后先看这里：压缩包根目录有 安装.exe、install.ps1 和 GtaSub 文件夹。
+先把压缩包完整解压到一个文件夹（不要直接在压缩包里双击），然后双击 安装.exe。
+会打开图形安装窗口，不会弹黑色命令行窗口；只需要在窗口里选一次启动器文件夹。
+安装器会检查这个启动器实际用的是 VISE 还是原生 mods（ViceHook / LARP 原生）加载，不需要你自己判断启动器类型，也不要求必须是 VODKA。
 
+【窗口操作步骤】
+1. 双击 安装.exe（如果提示找不到 install.ps1，说明没完整解压）。
+2. 点「选择文件夹...」，选一次启动器文件夹。
+3. 窗口会显示检测结果和安装目标；确认后点「开始安装」。
+4. 等待弹出「安装完成」，退出游戏后重新启动启动器即可。
 
-【用 VODKA】
-第 1 步：放文件夹
-把整个 GtaSub 文件夹放进：
-    VODKA\mods\
+【文件夹怎么选】
+- VODKA 玩家：选有 vodka.exe 的文件夹（VODKA 根目录），不要选游戏本体目录。
+- LarpCity 玩家：选 Larp 或 Larp\bin 都可以；没装 VISE 时装到 Larp\mods，装了 VISE 时装到 Larp\bin\plugins。
+- VIctory / Darner：选有 victory.exe / darner.exe 的文件夹，原生 mods 装到 %LOCALAPPDATA%\victory\mods 或 %LOCALAPPDATA%\darner\mods。
+- 其他启动器：选启动器 exe 所在目录；如果目录里有 mods 文件夹，会按原生 mods 处理。
+- 不管哪个启动器，只要运行器旁边装了 VISE（有 plugins、xinput1_4.dll 或 vise 相关文件），安装器就优先按 VISE 装到 plugins。
+- 选完会显示检测结果和目标目录，按回车开始安装；输入 N 可取消。
 
-第 2 步：放插件
-把 GtaSub 文件夹里的 GtaSub.asi 复制到：
-    VODKA\mods\
-放好后应该看到：
-    VODKA\mods\GtaSub.asi
-    VODKA\mods\GtaSub\GtaSubNative.exe
+【安装器会自动装到】
+VISE 加载器（任何启动器，如 VODKA+VISE、LarpCity\bin 的 VISE）：
+    <运行器>\plugins\GtaSub.asi
+    <运行器>\GtaSub\
+    <运行器>\plugins\AudioProbe.state（首次进游戏后生成）
+原生 mods（ViceHook / LARP 原生）：
+    VODKA：VODKA\mods\GtaSub.asi + VODKA\mods\GtaSub\（launcher-config.json 里 paths.modsDir 有自定义目录时优先装到自定义目录）
+    LarpCity / LARP：Larp\mods\GtaSub.asi + Larp\mods\GtaSub\
+    VIctory：%LOCALAPPDATA%\victory\mods\GtaSub.asi + ...\GtaSub\
+    Darner：%LOCALAPPDATA%\darner\mods\GtaSub.asi + ...\GtaSub\（设了 DARNER_HOME 时在 DARNER_HOME\mods）
+    状态文件：<mods 目录>\AudioProbe.state（首次进游戏后生成）
 
-第 3 步：开始游戏
-打开 VODKA →「模组」页，确认 GtaSub.asi 开关是打开的 → 点开始游戏。
-进入游戏后会自动启动字幕，不需要手动打开 GtaSub。
+说明：
+- 安装器按启动器实际加载方式安装，不需要自己猜 VISE 还是 ViceHook。
+- 同一启动器两套加载器同时存在时，只装当前检测到的加载器入口；另一套旧的 GtaSub.asi 会提示改名为 .disabled-by-installer，避免重复加载。
+- 启动器有「模组」页的话，确认 GtaSub.asi 已开启；然后开始游戏。
+- VISE 模式启动游戏即可，GtaSubNative.exe 会自动拉起。
 
-
-【用 VISE】
-VISE 只从 plugins 目录加载插件。把整个 GtaSub 文件夹放进游戏根目录（或游戏根目录\mods），
-再把 GtaSub.asi 放进 plugins，二选一即可：
-    游戏根目录\GtaSub\GtaSubNative.exe
-    或 游戏根目录\mods\GtaSub\GtaSubNative.exe
-    游戏根目录\plugins\GtaSub.asi
-启动游戏即可：GtaSubNative.exe 和 AudioProbe.state 都会自动查找，
-不需要手动设 GAMESUB_EXE / GAMESUB_PROBE_STATE 环境变量。
-（如果 GtaSub 文件夹本身放在 plugins\GtaSub\，也能自动识别。）
-
-
-注意
+【注意】
 - 不要把 GtaSubNative.exe 直接丢进 mods 或 plugins 根目录。
 - 不要只放 GtaSub.asi 不放 GtaSub 文件夹。
-- 不要删 GameSub 文件夹里的文件（尤其是 GameSub\native.mode，缺少它字幕不会生效）。
-- VODKA 模组页只显示 .asi / .dll，看到 GtaSub.asi 就对了。
+- 不要删 GameSub\native.mode，缺少它字幕不会生效。
+- 不需要再手动设置 GAMESUB_EXE / GAMESUB_PROBE_STATE 环境变量；以前设过建议删掉。
+- 安装或更新前先退出游戏和 GtaSubNative。
+- 没字幕时先退出重进；仍然没有，把 AudioProbe.log 和 GtaSub\gtasub.log 发给作者。
 
 卸载：删掉 GtaSub 文件夹和对应的 GtaSub.asi。
-
-没字幕时：先退出游戏，确认目录结构正确，再重新进一次。
-仍然没有，把 AudioProbe.log 和 GtaSub\gtasub.log 发给作者。

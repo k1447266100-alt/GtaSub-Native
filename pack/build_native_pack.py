@@ -6,7 +6,9 @@ import sys
 import zlib
 from pathlib import Path
 
-GAMESUB = Path(r'E:\xl\Veyra-2.2.4\GameSub')
+# 必须用原生完整版暂存目录的最新 catalog.vsc；外挂版 GameSub 的 catalog 地址可能落后，
+# 用它生成 radio_programs/program_stem 会导致原生版电台节目地址全部对不上。
+GAMESUB = Path(r'E:\xl\GtaSub\dist\editions\stage_native\GtaSub\GameSub')
 sys.path.insert(0, str(GAMESUB / 'app'))
 from gamesub.probe_catalog import Catalog, STREAM_MASK
 TOOLS = Path(__file__).resolve().parent

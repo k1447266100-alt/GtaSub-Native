@@ -16,6 +16,14 @@ def _probe_dirs(anc):
     )
 
 
+def _ancestors(root, max_up=3):
+    """只看安装层附近，避免把同盘/同父目录下另一个 VODKA 的旧 state 当成自己的。"""
+    out = [root]
+    for p in root.parents[:max_up]:
+        out.append(p)
+    return out
+
+
 def _newest_state(files):
     best = None
     best_mtime = None
@@ -34,9 +42,19 @@ def resolve_probe_state(root, explicit=None):
     if env:
         return Path(env)
     root = Path(root).resolve()
-    ancestors = (root, *root.parents)
-    # 1) 已生成 state：在 GtaSub 所在层及各级父目录下找，兼顾 VODKA mods 与 VISE plugins。
-    for anc in ancestors:
+    ancestors = _ancestors(root)
+    # GtaSub 文件夹里也自带一份 GtaSub.asi（发布包原样），它不是加载入口；
+    # 真正的入口在上一级 mods 或运行器的 plugins，因此从再上一级开始找。
+    loader_levels = ancestors[2:] if len(ancestors) > 2 else ancestors
+    # 1) 先按实际加载入口定位状态目录：ASI 在哪，AudioProbe.state 就写在哪。
+    #    不能先扫所有祖先的已有 state，否则旁边 VODKA/Larp 遗留的 state 会被误认。
+    for anc in loader_levels:
+        for d in _probe_dirs(anc):
+            for name in ('GtaSub.asi', 'AudioProbe.asi'):
+                if (d / name).is_file():
+                    return d / 'AudioProbe.state'
+    # 2) 没有入口文件时，再取离 GtaSub 最近的已生成 state。
+    for anc in loader_levels:
         files = []
         for d in _probe_dirs(anc):
             c = d / 'AudioProbe.state'
@@ -44,21 +62,15 @@ def resolve_probe_state(root, explicit=None):
                 files.append(c)
         if files:
             return _newest_state(files)
-    # 2) 游戏还没启动、state 尚未生成：按 GtaSub.asi / AudioProbe.asi 的实际位置判断 sidecar 目录。
-    for anc in ancestors:
+    # 3) state 还没生成：按存在的 mods / plugins 目录推断。
+    for anc in loader_levels:
         for d in _probe_dirs(anc):
-            for name in ('GtaSub.asi', 'AudioProbe.asi'):
-                if (d / name).is_file():
-                    return d / 'AudioProbe.state'
-    # 3) 只有目录存在：沿用原来的 mods 兜底，并补上 VISE 的 plugins 目录。
-    for anc in ancestors:
-        for d in _probe_dirs(anc):
-            if (d / 'AudioProbe.state').exists():
-                return d / 'AudioProbe.state'
             if d.is_dir() and (d.name.lower() == 'mods' or d == anc / 'plugins'):
                 return d / 'AudioProbe.state'
-    # 4) 最后兜底：同级加载器目录。
+    # 4) 最后兜底：运行器目录（GtaSub 的上一级）下的 plugins 或 mods。
     parent = root.parents[1] if len(root.parents) > 1 else root
     if (parent / 'plugins').is_dir():
         return parent / 'plugins' / 'AudioProbe.state'
+    if (parent / 'mods').is_dir():
+        return parent / 'mods' / 'AudioProbe.state'
     return parent / 'VODKA' / 'mods' / 'AudioProbe.state'

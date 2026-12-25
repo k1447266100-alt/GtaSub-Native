@@ -32,9 +32,24 @@ audio-probe\build-gtasub-asi.bat
 
 Python 侧代码不需要编译，部署到 `VODKA\mods\GtaSub\GameSub\app\gamesub` 后由 worker 加载。
 
+## 版本与自动更新
+
+原生版版本号独立于外挂版，只维护两处源码：
+
+- `native\GtaSubNative.cs` 的 `Program.Ver` / `Program.Rev`
+- `audio-probe\AudioProbe.vise.cpp` 的 `kVisePluginVersion`
+
+发版流程：
+
+1. 改上面两处版本号，重建 HUD（`native\build-native.ps1 -Out bin\GtaSubNative.exe`）和 ASI（运行 `audio-probe\build-gtasub-asi.bat` 后把 `dist\GtaSub.asi` 复制到 `bin\GtaSub.asi`）。
+2. 打完整包：`E:\xl\GtaSub\tools\pack_editions.ps1 -Edition native`。原生清单 `pack\pack_manifest_native.json` 的 `version_src` 会自动读取原生源码版本，不再跟随外挂版版本号。
+3. 生成原生版更新 feed：`E:\xl\GtaSub\tools\make-update-native.ps1 -Notes "..."`，产物在 `dist\update_native_<版本>\`；确认改为正式发布后加 `-Deploy` 部署到 `E:\QQBot\gallery\gtasub\native\`，客户端默认地址为 `https://gallery.439999.asia/gtasub/native/latest.json`。
+
+自动更新只会替换 `GtaSubNative.exe`；安装器、`GtaSub.asi`、GameSub 脚本和字幕库有变化时，完整包仍需从网盘 / 夸克下载覆盖安装。
+
 ## 直接部署
 
-仓库里已经带了运行所需的全部数据、运行时和二进制文件。把 `bin\GtaSub.asi` 放到 `VODKA\mods\`（VISE 则放到游戏根目录的 `plugins\`），再把本仓库里的 `gamesub`、`data`、`police`、`npc`、`ui`、`runtime` 和 `bin\GtaSubNative.exe` 按原目录结构放进 `VODKA\mods\GtaSub\GameSub\`（VISE 可放游戏根目录 `GtaSub\GameSub\` 或 `mods\GtaSub\GameSub\`，ASI 会自动拉起 exe 并定位 `AudioProbe.state`，不需要设环境变量）即可（`data` 内容对应 `GameSub` 根目录文件）。`GameSub\native.mode` 必须保留，worker 靠它进入原生探针模式。
+仓库里已经带了运行所需的全部数据、运行时和二进制文件。把 `bin\GtaSub.asi` 放到 `VODKA\mods\`（VISE 则放到运行器 exe 旁的 `plugins\`，例如 `VODKA\plugins\` 或 `Larp\bin\plugins\`），再把本仓库里的 `gamesub`、`data`、`police`、`npc`、`ui`、`runtime` 和 `bin\GtaSubNative.exe` 按原目录结构放进 `VODKA\mods\GtaSub\GameSub\`（VISE 放到运行器目录的 `GtaSub\GameSub\`，例如 `VODKA\GtaSub\GameSub\` 或 `Larp\bin\GtaSub\GameSub\`，ASI 会自动拉起 exe 并定位 `AudioProbe.state`，不需要设环境变量）即可（`data` 内容对应 `GameSub` 根目录文件）。`GameSub\native.mode` 必须保留，worker 靠它进入原生探针模式。发布包根目录带 `安装.exe` / `install.ps1`：双击 `安装.exe` 会打开图形界面（无命令行窗口），普通用户只需选一次启动器文件夹，安装器会按运行器实际加载方式（VISE `plugins` 或原生 mods / ViceHook）自动选择安装目录，支持 VODKA、LarpCity / LARP、VIctory、Darner 及带 `mods` 目录的其他启动器。
 
 ## 说明
 

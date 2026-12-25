@@ -1,0 +1,946 @@
+﻿param(
+    [ValidateSet('', 'native', 'vise', 'vodka')]
+    [string]$Mode = '',
+    [string]$Target = '',
+    [switch]$Silent,
+    [switch]$Cli
+)
+
+$ErrorActionPreference = 'Stop'
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+
+$script:GuiMode = $false
+$script:GuiLogBox = $null
+$script:GuiForm = $null
+$script:GuiPathBox = $null
+$script:GuiLoaderLabel = $null
+$script:GuiTargetLabel = $null
+$script:GuiInstallBtn = $null
+$script:GuiChooseBtn = $null
+$script:GuiInitialTarget = ''
+$script:SelectedFolder = ''
+$script:Detected = $null
+
+$script:SourceRoot = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+$script:SourceApp = Join-Path $script:SourceRoot 'GtaSub'
+$script:SourceAsi = Join-Path $script:SourceApp 'GtaSub.asi'
+
+function Append-GuiLog([string]$Line) {
+    if ($script:GuiLogBox) {
+        $script:GuiLogBox.AppendText($Line + "`r`n")
+        $script:GuiLogBox.SelectionStart = $script:GuiLogBox.TextLength
+        $script:GuiLogBox.ScrollToCaret()
+        try { [System.Windows.Forms.Application]::DoEvents() } catch {}
+    }
+}
+
+function Show-Info([string]$Message) {
+    if ($script:GuiMode -and $script:GuiLogBox) {
+        Append-GuiLog $Message
+        return
+    }
+    Write-Host $Message
+}
+
+function Show-Warn([string]$Message) {
+    if ($script:GuiMode -and $script:GuiLogBox) {
+        Append-GuiLog ("[提示] " + $Message)
+        return
+    }
+    Write-Host ("[提示] " + $Message) -ForegroundColor Yellow
+}
+
+function Show-Success([string]$Message) {
+    if ($script:GuiMode -and $script:GuiLogBox) {
+        Append-GuiLog ("[完成] " + $Message)
+        return
+    }
+    Write-Host $Message -ForegroundColor Green
+}
+
+function Get-LocalAppDataDir {
+    if ($env:LOCALAPPDATA) { return $env:LOCALAPPDATA }
+    if ($env:USERPROFILE) { return (Join-Path $env:USERPROFILE 'AppData\Local') }
+    return $null
+}
+
+function Get-LauncherConfig([string]$Root) {
+    $result = @{ CustomModsDir = ''; DisableNativeMods = $false }
+    $cfg = Join-Path $Root 'launcher-config.json'
+    if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) { return $result }
+    try {
+        $j = Get-Content -LiteralPath $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($j.paths -and $j.paths.modsDir) {
+            $result.CustomModsDir = ([string]$j.paths.modsDir).Trim()
+        }
+        if ($j.launch) {
+            $result.DisableNativeMods = [bool]$j.launch.disableNativeMods
+        }
+    } catch {}
+    return $result
+}
+
+function Resolve-CustomModsDir([string]$Root, [string]$Custom) {
+    if (-not $Custom) { return $null }
+    $expanded = [Environment]::ExpandEnvironmentVariables($Custom)
+    if ([IO.Path]::IsPathRooted($expanded)) { return $expanded }
+    return (Join-Path $Root $expanded)
+}
+
+function Test-SourcePackage {
+    if (-not (Test-Path -LiteralPath $script:SourceAsi -PathType Leaf)) {
+        throw "安装包不完整，缺少 GtaSub\GtaSub.asi"
+    }
+    $required = @(
+        (Join-Path $script:SourceApp 'GtaSubNative.exe'),
+        (Join-Path $script:SourceApp 'GameSub\native.mode'),
+        (Join-Path $script:SourceApp 'GameSub\catalog.vsc')
+    )
+    foreach ($p in $required) {
+        if (-not (Test-Path -LiteralPath $p)) {
+            throw ("安装包不完整，缺少: {0}" -f $p)
+        }
+    }
+}
+
+function Install-AppFolder([string]$DestDir) {
+    $srcFull = [IO.Path]::GetFullPath($script:SourceApp).TrimEnd('\')
+    $destFull = [IO.Path]::GetFullPath($DestDir).TrimEnd('\')
+    if ($srcFull -ieq $destFull) {
+        Show-Info "GtaSub 文件夹已经在目标位置，跳过复制。"
+        return
+    }
+    $parent = Split-Path -Parent $DestDir
+    if (-not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    if (-not (Test-Path -LiteralPath $DestDir)) {
+        New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+    }
+    & robocopy.exe $script:SourceApp $DestDir /E /R:2 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) {
+        throw ("复制 GtaSub 文件夹失败（robocopy 返回 {0}）。请先退出游戏和 GtaSub 再试。" -f $LASTEXITCODE)
+    }
+}
+
+function Copy-AsiFile([string]$DestAsi) {
+    $parent = Split-Path -Parent $DestAsi
+    if (-not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    Copy-Item -LiteralPath $script:SourceAsi -Destination $DestAsi -Force
+}
+
+function Disable-OtherLoaderAsi([string[]]$Paths, [string]$OtherModeName) {
+    foreach ($p in $Paths) {
+        if (-not $p) { continue }
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
+        Show-Warn ("检测到另一套加载器入口: {0}" -f $p)
+        if ($Silent) {
+            Show-Warn "当前是静默安装，没有改名；请手动移走或改名，避免两套加载器重复加载。"
+            continue
+        }
+        $doRename = $false
+        if ($script:GuiMode) {
+            $msg = "检测到另一套加载器入口：`r`n$p`r`n`r`n是否重命名为 .disabled-by-installer，避免两套加载器重复加载？"
+            $res = [System.Windows.Forms.MessageBox]::Show($msg, 'GtaSub 安装器', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+            $doRename = ($res -eq [System.Windows.Forms.DialogResult]::Yes)
+        } else {
+            $ans = Read-Host "  是否重命名为 .disabled-by-installer，避免两套加载器重复加载？[Y/n]"
+            $doRename = ($ans -eq '' -or $ans -match '^[Yy]')
+        }
+        if ($doRename) {
+            $parent = Split-Path -Parent $p
+            $leaf = Split-Path -Leaf $p
+            $newName = $leaf + '.disabled-by-installer'
+            if (Test-Path -LiteralPath (Join-Path $parent $newName)) {
+                $newName = $leaf + '.disabled-by-installer-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+            }
+            Rename-Item -LiteralPath $p -NewName $newName -Force
+            Show-Info ("  已重命名: {0}" -f (Join-Path $parent $newName))
+        } else {
+            Show-Warn "保持原样；请自行确认另一套加载器（$OtherModeName）已关闭，避免重复加载。"
+        }
+    }
+}
+
+function Warn-OldEnvVars {
+    $found = @()
+    foreach ($name in @('GAMESUB_EXE', 'GAMESUB_PROBE_STATE')) {
+        $userVal = [Environment]::GetEnvironmentVariable($name, 'User')
+        $machineVal = [Environment]::GetEnvironmentVariable($name, 'Machine')
+        if ($userVal) { $found += ("{0}={1}" -f $name, $userVal) }
+        elseif ($machineVal) { $found += ("{0}={1}" -f $name, $machineVal) }
+    }
+    if ($found.Count -gt 0) {
+        Show-Warn ("检测到旧的 GAMESUB_* 环境变量: {0}" -f ($found -join '; '))
+        Show-Warn "新版会自动定位路径；旧环境变量可能干扰，如非必要请在系统环境变量里删除。"
+    }
+}
+
+function Verify-Install([string]$AppDir, [string]$AsiPath) {
+    $mustExist = @(
+        (Join-Path $AppDir 'GtaSubNative.exe'),
+        (Join-Path $AppDir 'GameSub\native.mode'),
+        (Join-Path $AppDir 'GameSub\catalog.vsc'),
+        $AsiPath
+    )
+    foreach ($p in $mustExist) {
+        if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+            throw ("安装后校验失败，缺少: {0}" -f $p)
+        }
+    }
+}
+
+function Test-VisePresent([string]$RunnerRoot, [string]$PluginDir) {
+    if (-not $RunnerRoot) { return $false }
+    if (-not (Test-Path -LiteralPath $RunnerRoot -PathType Container)) { return $false }
+    if (-not $PluginDir) { $PluginDir = Join-Path $RunnerRoot 'plugins' }
+
+    foreach ($f in @('vise_core.dll', 'vise.ini', 'vise.log')) {
+        if (Test-Path -LiteralPath (Join-Path $RunnerRoot $f) -PathType Leaf) { return $true }
+    }
+    $hit = Get-ChildItem -LiteralPath $RunnerRoot -Filter 'vise*.dll' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($hit) { return $true }
+
+    if (Test-Path -LiteralPath $PluginDir -PathType Container) {
+        $hit = Get-ChildItem -LiteralPath $PluginDir -Filter 'vise*.asi' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($hit) { return $true }
+        $hit = Get-ChildItem -LiteralPath $PluginDir -Filter 'vise*.dll' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($hit) { return $true }
+    }
+
+    # VISE 通过运行器 exe 旁的 xinput1_4.dll 加载，并带 plugins 目录
+    $hasShim = Test-Path -LiteralPath (Join-Path $RunnerRoot 'xinput1_4.dll') -PathType Leaf
+    $hasPlugins = Test-Path -LiteralPath $PluginDir -PathType Container
+    if ($hasShim -and $hasPlugins) { return $true }
+    return $false
+}
+
+function Get-ViseRunnerDir([string]$Selected) {
+    if (-not (Test-Path -LiteralPath $Selected -PathType Container)) { return $null }
+    $dir = (Resolve-Path -LiteralPath $Selected).Path
+    $leaf = Split-Path -Leaf $dir
+    if ($leaf -ieq 'plugins') {
+        $runner = Split-Path -Parent $dir
+        if (Test-VisePresent $runner $dir) { return $runner }
+        return $null
+    }
+    if (Test-VisePresent $dir (Join-Path $dir 'plugins')) { return $dir }
+    $bin = Join-Path $dir 'bin'
+    if ((Test-Path -LiteralPath $bin -PathType Container) -and (Test-VisePresent $bin (Join-Path $bin 'plugins'))) {
+        return $bin
+    }
+    return $null
+}
+
+function Get-OtherVisePaths([string]$Root, [string]$ModsDir) {
+    $paths = @()
+    if ($Root) {
+        $paths += (Join-Path $Root 'plugins\GtaSub.asi')
+        $bin = Join-Path $Root 'bin'
+        if (Test-Path -LiteralPath $bin -PathType Container) {
+            $paths += (Join-Path $bin 'plugins\GtaSub.asi')
+        }
+    }
+    if ($ModsDir) {
+        $paths += (Join-Path $ModsDir 'plugins\GtaSub.asi')
+    }
+    $seen = @{}
+    $out = @()
+    foreach ($p in $paths) {
+        if (-not $p) { continue }
+        $k = $p.ToLowerInvariant()
+        if (-not $seen.ContainsKey($k)) {
+            $seen[$k] = $true
+            $out += $p
+        }
+    }
+    return $out
+}
+
+function Get-NativeModsDirsForRunner([string]$RunnerRoot) {
+    $dirs = @()
+    if (-not $RunnerRoot) { return $dirs }
+    $dir = (Resolve-Path -LiteralPath $RunnerRoot).Path
+    $leaf = Split-Path -Leaf $dir
+    $parent = Split-Path -Parent $dir
+
+    $dirs += (Join-Path $dir 'mods')
+    if ($leaf -ieq 'bin') {
+        $dirs += (Join-Path $parent 'mods')
+    }
+
+    if (Test-Path -LiteralPath (Join-Path $dir 'launcher-config.json') -PathType Leaf) {
+        $cfg = Get-LauncherConfig $dir
+        $custom = Resolve-CustomModsDir $dir $cfg.CustomModsDir
+        if ($custom) { $dirs += $custom }
+    }
+
+    if (Test-Path -LiteralPath (Join-Path $dir 'larp.exe') -PathType Leaf) {
+        if ($leaf -ieq 'bin') { $larpRoot = $parent } else { $larpRoot = $dir }
+        $dirs += (Join-Path $larpRoot 'mods')
+        $dirs += (Join-Path $larpRoot 'bin\mods')
+        $local = Get-LocalAppDataDir
+        if ($local) { $dirs += (Join-Path $local 'larp\mods') }
+    }
+    if (Test-Path -LiteralPath (Join-Path $dir 'victory.exe') -PathType Leaf) {
+        $local = Get-LocalAppDataDir
+        if ($local) { $dirs += (Join-Path $local 'victory\mods') }
+    }
+    if (Test-Path -LiteralPath (Join-Path $dir 'darner.exe') -PathType Leaf) {
+        $local = Get-LocalAppDataDir
+        if ($local) {
+            if ($env:DARNER_HOME) { $dirs += (Join-Path $env:DARNER_HOME 'mods') }
+            else { $dirs += (Join-Path $local 'darner\mods') }
+        }
+    }
+
+    $seen = @{}
+    $out = @()
+    foreach ($d in $dirs) {
+        if (-not $d) { continue }
+        $k = $d.ToLowerInvariant()
+        if (-not $seen.ContainsKey($k)) {
+            $seen[$k] = $true
+            $out += $d
+        }
+    }
+    return $out
+}
+
+function Resolve-ViseTargets([string]$Selected) {
+    if (-not (Test-Path -LiteralPath $Selected -PathType Container)) {
+        throw ("目录不存在: {0}" -f $Selected)
+    }
+    $dir = (Resolve-Path -LiteralPath $Selected).Path
+    $runnerRoot = Get-ViseRunnerDir $dir
+    if (-not $runnerRoot) {
+        throw "没检测到 VISE 加载器（运行器 exe 旁应有 plugins、xinput1_4.dll 或 vise_core.dll / vise.ini）。请选择启动器文件夹，安装器会自动判断它用的是 VISE 还是原生 mods。"
+    }
+    $leaf = Split-Path -Leaf $dir
+    if ($leaf -ieq 'plugins') {
+        $pluginDir = $dir
+    } else {
+        $pluginDir = Join-Path $runnerRoot 'plugins'
+    }
+    return @{ Root = $runnerRoot; PluginDir = $pluginDir; AppDir = (Join-Path $runnerRoot 'GtaSub') }
+}
+
+function Resolve-NativeTargets([string]$Selected) {
+    if (-not (Test-Path -LiteralPath $Selected -PathType Container)) {
+        throw ("目录不存在: {0}" -f $Selected)
+    }
+    $dir = (Resolve-Path -LiteralPath $Selected).Path
+    $leaf = Split-Path -Leaf $dir
+
+    if ($leaf -ieq 'plugins') {
+        throw "选到的是 plugins 文件夹，但没检测到 VISE 加载器。请选择启动器文件夹（有 vodka.exe / larp.exe / darner.exe 等 exe 的目录，或 LarpCity 的 Larp 目录）。"
+    }
+
+    # 直接选到了 mods 目录
+    if ($leaf -ieq 'mods') {
+        $root = Split-Path -Parent $dir
+        $kind = '启动器原生 mods（ViceHook / LARP 原生）'
+        $disableNative = $false
+        $warnNoMods = $false
+        if ((Test-Path -LiteralPath (Join-Path $root 'bin\larp.exe') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $root 'larp.exe') -PathType Leaf)) {
+            $kind = 'LarpCity / LARP 原生 mods'
+            $warnNoMods = $true
+        } elseif ((Test-Path -LiteralPath (Join-Path $root 'vodka.exe') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $root 'vodka-launcher.exe') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $root 'launcher-config.json') -PathType Leaf)) {
+            $kind = 'VODKA 原生 mods（ViceHook / LARP 原生）'
+            $cfg = Get-LauncherConfig $root
+            $disableNative = [bool]$cfg.DisableNativeMods
+        } elseif (Test-Path -LiteralPath (Join-Path $root 'victory.exe') -PathType Leaf) {
+            $kind = 'VIctory 原生 mods'
+        } elseif (Test-Path -LiteralPath (Join-Path $root 'darner.exe') -PathType Leaf) {
+            $kind = 'Darner 原生 mods'
+        }
+        return @{
+            Root = $root
+            ModsDir = $dir
+            Kind = $kind
+            DisableNativeMods = $disableNative
+            WarnNoMods = $warnNoMods
+            OtherViseAsi = @(Get-OtherVisePaths $root $dir)
+        }
+    }
+
+    # LarpCity / LARP：选到 Larp 根目录（里面有 bin\larp.exe）或 Larp\bin
+    if (Test-Path -LiteralPath (Join-Path $dir 'bin\larp.exe') -PathType Leaf) {
+        $larpRoot = $dir
+        $modsDir = Join-Path $larpRoot 'mods'
+        return @{
+            Root = $larpRoot
+            ModsDir = $modsDir
+            Kind = 'LarpCity / LARP 原生 mods'
+            DisableNativeMods = $false
+            WarnNoMods = $true
+            OtherViseAsi = @(Get-OtherVisePaths $larpRoot $modsDir)
+        }
+    }
+    if (Test-Path -LiteralPath (Join-Path $dir 'larp.exe') -PathType Leaf) {
+        if ($leaf -ieq 'bin') {
+            $larpRoot = Split-Path -Parent $dir
+        } else {
+            $larpRoot = $dir
+        }
+        $modsDir = Join-Path $larpRoot 'mods'
+        return @{
+            Root = $larpRoot
+            ModsDir = $modsDir
+            Kind = 'LarpCity / LARP 原生 mods'
+            DisableNativeMods = $false
+            WarnNoMods = $true
+            OtherViseAsi = @(Get-OtherVisePaths $larpRoot $modsDir)
+        }
+    }
+
+    # 某些 larp 分支：选到了 bin，目录里有启动器 exe 或上级有 mods
+    if ($leaf -ieq 'bin') {
+        $parentRoot = Split-Path -Parent $dir
+        $hasBinExe = @(Get-ChildItem -LiteralPath $dir -Filter '*.exe' -File -ErrorAction SilentlyContinue).Count -gt 0
+        if ($hasBinExe -or (Test-Path -LiteralPath (Join-Path $parentRoot 'mods') -PathType Container)) {
+            $modsDir = Join-Path $parentRoot 'mods'
+            return @{
+                Root = $parentRoot
+                ModsDir = $modsDir
+                Kind = '启动器原生 mods（ViceHook / LARP 原生）'
+                DisableNativeMods = $false
+                WarnNoMods = $true
+                OtherViseAsi = @(Get-OtherVisePaths $parentRoot $modsDir)
+            }
+        }
+    }
+
+    # VODKA（只是一类启动器，不写死为唯一选择）
+    $looksVodka = (
+        (Test-Path -LiteralPath (Join-Path $dir 'vodka.exe') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $dir 'vodka-launcher.exe') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $dir 'launcher-config.json') -PathType Leaf)
+    )
+    if ($looksVodka) {
+        $cfg = Get-LauncherConfig $dir
+        $modsDir = Resolve-CustomModsDir $dir $cfg.CustomModsDir
+        if (-not $modsDir) { $modsDir = Join-Path $dir 'mods' }
+        return @{
+            Root = $dir
+            ModsDir = $modsDir
+            Kind = 'VODKA 原生 mods（ViceHook / LARP 原生）'
+            DisableNativeMods = [bool]$cfg.DisableNativeMods
+            WarnNoMods = $false
+            OtherViseAsi = @(Get-OtherVisePaths $dir $modsDir)
+        }
+    }
+
+    # VIctory
+    if (Test-Path -LiteralPath (Join-Path $dir 'victory.exe') -PathType Leaf) {
+        $local = Get-LocalAppDataDir
+        if (-not $local) { throw "找不到 LOCALAPPDATA，无法定位 VIctory 的 mods 目录。" }
+        $modsDir = Join-Path $local 'victory\mods'
+        return @{
+            Root = $dir
+            ModsDir = $modsDir
+            Kind = 'VIctory 原生 mods'
+            DisableNativeMods = $false
+            WarnNoMods = $false
+            OtherViseAsi = @(Get-OtherVisePaths $dir $modsDir)
+        }
+    }
+
+    # Darner
+    if (Test-Path -LiteralPath (Join-Path $dir 'darner.exe') -PathType Leaf) {
+        $base = $null
+        if ($env:DARNER_HOME) { $base = $env:DARNER_HOME } else {
+            $local = Get-LocalAppDataDir
+            if ($local) { $base = Join-Path $local 'darner' }
+        }
+        if (-not $base) { throw "找不到 LOCALAPPDATA，无法定位 Darner 的 mods 目录。" }
+        $modsDir = Join-Path $base 'mods'
+        return @{
+            Root = $dir
+            ModsDir = $modsDir
+            Kind = 'Darner 原生 mods'
+            DisableNativeMods = $false
+            WarnNoMods = $false
+            OtherViseAsi = @(Get-OtherVisePaths $dir $modsDir)
+        }
+    }
+
+    # 通用启动器：目录下已有 mods 文件夹
+    if (Test-Path -LiteralPath (Join-Path $dir 'mods') -PathType Container) {
+        $modsDir = Join-Path $dir 'mods'
+        return @{
+            Root = $dir
+            ModsDir = $modsDir
+            Kind = '启动器原生 mods（ViceHook / LARP 原生）'
+            DisableNativeMods = $false
+            WarnNoMods = $false
+            OtherViseAsi = @(Get-OtherVisePaths $dir $modsDir)
+        }
+    }
+
+    throw ("没检测到启动器使用的是 VISE 还是原生 mods 加载器。请选择启动器文件夹：VODKA 根目录（有 vodka.exe）、LarpCity 的 Larp 或 Larp\bin、VIctory、Darner 等。")
+}
+
+function Resolve-AutoTarget([string]$Selected) {
+    if (-not (Test-Path -LiteralPath $Selected -PathType Container)) {
+        throw ("目录不存在: {0}" -f $Selected)
+    }
+    $dir = (Resolve-Path -LiteralPath $Selected).Path
+    $leaf = Split-Path -Leaf $dir
+
+    if ($leaf -ieq 'plugins') {
+        $runner = Get-ViseRunnerDir $dir
+        if ($runner) {
+            return @{ Mode = 'vise'; Target = $runner; Note = ("检测到启动器使用 VISE 加载器（运行器: {0}）" -f $runner) }
+        }
+        throw "选到的是 plugins 文件夹，但没检测到 VISE 加载器。请重新选择启动器文件夹（有启动器 exe 的目录，或 LarpCity 的 Larp 目录）。"
+    }
+
+    if ($leaf -ieq 'mods') {
+        $root = Split-Path -Parent $dir
+        $vrunner = Get-ViseRunnerDir $root
+        if ($vrunner) {
+            return @{ Mode = 'vise'; Target = $vrunner; Note = '检测到该启动器使用 VISE 加载器，按 VISE 安装' }
+        }
+        $nt = Resolve-NativeTargets $dir
+        return @{ Mode = 'native'; Target = $dir; Native = $nt; Note = ("检测到启动器使用原生 mods 加载（{0}）" -f $nt.Kind) }
+    }
+
+    $vrunner = Get-ViseRunnerDir $dir
+    if ($vrunner) {
+        $brand = ''
+        if (Test-Path -LiteralPath (Join-Path $vrunner 'vodka.exe') -PathType Leaf) { $brand = '（VODKA）' }
+        elseif (Test-Path -LiteralPath (Join-Path $vrunner 'larp.exe') -PathType Leaf) { $brand = '（LarpCity）' }
+        elseif (Test-Path -LiteralPath (Join-Path $vrunner 'victory.exe') -PathType Leaf) { $brand = '（VIctory）' }
+        elseif (Test-Path -LiteralPath (Join-Path $vrunner 'darner.exe') -PathType Leaf) { $brand = '（Darner）' }
+        return @{ Mode = 'vise'; Target = $vrunner; Note = ("检测到启动器使用 VISE 加载器{0}" -f $brand) }
+    }
+
+    $nt = Resolve-NativeTargets $dir
+    return @{ Mode = 'native'; Target = $dir; Native = $nt; Note = ("检测到启动器使用原生 mods 加载（{0}）" -f $nt.Kind) }
+}
+
+function Install-NativeTarget([hashtable]$t) {
+    Show-Info ("启动器目录: {0}" -f $t.Root)
+    Show-Info ("mods 目录  : {0}" -f $t.ModsDir)
+    Show-Info "安装方式  : 原生 mods（ViceHook / LARP 原生加载）"
+    Show-Info ("识别类型  : {0}" -f $t.Kind)
+    if ($t.DisableNativeMods) {
+        Show-Warn "启动器配置里禁用了原生 mods（disableNativeMods=true）；请到启动器设置里开启原生 mods，否则 GtaSub 不会加载。"
+    }
+    if ($t.WarnNoMods) {
+        $noMods = [Environment]::GetEnvironmentVariable('LARP_NO_MODS')
+        if (-not $noMods) { $noMods = [Environment]::GetEnvironmentVariable('LARP_NO_MODS', 'User') }
+        if ($noMods -eq '1') {
+            Show-Warn "检测到环境变量 LARP_NO_MODS=1，LARP 的原生 mods 加载被关闭；请删除这个环境变量再启动游戏。"
+        }
+    }
+    Show-Info ""
+
+    Disable-OtherLoaderAsi @($t.OtherViseAsi) 'VISE'
+
+    $appDir = Join-Path $t.ModsDir 'GtaSub'
+    $asiPath = Join-Path $t.ModsDir 'GtaSub.asi'
+    Install-AppFolder $appDir
+    Copy-AsiFile $asiPath
+    Verify-Install $appDir $asiPath
+    Warn-OldEnvVars
+
+    Show-Info ""
+    Show-Success "原生 mods 安装成功"
+    Show-Info ("程序目录 : {0}" -f $appDir)
+    Show-Info ("插件文件 : {0}" -f $asiPath)
+    Show-Info ("状态文件 : {0}" -f (Join-Path $t.ModsDir 'AudioProbe.state'))
+    Show-Info "请先退出游戏，再启动启动器；如果启动器有模组页，确认 GtaSub.asi 已开启。"
+}
+
+function Install-Native([string]$Selected) {
+    $t = Resolve-NativeTargets $Selected
+    Install-NativeTarget $t
+}
+
+function Install-Vise([string]$Selected) {
+    $t = Resolve-ViseTargets $Selected
+    Show-Info ("运行器目录: {0}" -f $t.Root)
+    Show-Info ("插件目录  : {0}" -f $t.PluginDir)
+    Show-Info "安装方式  : VISE 加载器（plugins）"
+    Show-Info ""
+
+    $otherPaths = @()
+    foreach ($modsDir in @(Get-NativeModsDirsForRunner $t.Root)) {
+        if ($modsDir) { $otherPaths += (Join-Path $modsDir 'GtaSub.asi') }
+    }
+    if ((Split-Path -Leaf $t.Root) -ieq 'bin') {
+        $otherPaths += (Join-Path (Split-Path -Parent $t.Root) 'mods\GtaSub.asi')
+    }
+    Disable-OtherLoaderAsi @($otherPaths | Select-Object -Unique) '原生 mods（ViceHook / LARP 原生）'
+
+    $asiPath = Join-Path $t.PluginDir 'GtaSub.asi'
+    Install-AppFolder $t.AppDir
+    Copy-AsiFile $asiPath
+    Verify-Install $t.AppDir $asiPath
+    Warn-OldEnvVars
+
+    Show-Info ""
+    Show-Success "VISE 安装成功"
+    Show-Info ("程序目录 : {0}" -f $t.AppDir)
+    Show-Info ("插件文件 : {0}" -f $asiPath)
+    Show-Info ("状态文件 : {0}" -f (Join-Path $t.PluginDir 'AudioProbe.state'))
+    Show-Info "请先退出游戏再启动；VISE 会从 plugins 加载 GtaSub.asi，GtaSub 程序会自动拉起。"
+}
+
+function Select-FolderDialog([string]$Description) {
+    Add-Type -AssemblyName System.Windows.Forms | Out-Null
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = $Description
+    $dlg.ShowNewFolderButton = $false
+    $res = $dlg.ShowDialog()
+    if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
+        return $dlg.SelectedPath
+    }
+    return $null
+}
+
+function Set-GuiFolder([string]$Folder) {
+    $script:SelectedFolder = $Folder
+    $script:Detected = $null
+    $script:GuiPathBox.Text = $Folder
+    $script:GuiLogBox.Clear()
+    $script:GuiLoaderLabel.ForeColor = [System.Drawing.Color]::FromArgb(90, 90, 90)
+    $script:GuiLoaderLabel.Text = '加载方式：正在检测...'
+    $script:GuiTargetLabel.Text = '安装目标：—'
+    $script:GuiInstallBtn.Text = '开始安装'
+    $script:GuiInstallBtn.Enabled = $false
+    $script:GuiInstallBtn.BackColor = [System.Drawing.Color]::FromArgb(176, 182, 190)
+    $script:GuiInstallBtn.ForeColor = [System.Drawing.Color]::White
+    try { [System.Windows.Forms.Application]::DoEvents() } catch {}
+    try {
+        $det = Resolve-AutoTarget $Folder
+        $script:Detected = $det
+        $note = $det.Note -replace '^检测到启动器使用', '加载方式：'
+        $script:GuiLoaderLabel.Text = $note
+        $script:GuiLoaderLabel.ForeColor = [System.Drawing.Color]::FromArgb(0, 112, 64)
+        if ($det.Mode -eq 'vise') {
+            $script:GuiTargetLabel.Text = ('安装目标：' + $det.Target)
+            Show-Info ('启动器文件夹: ' + $Folder)
+            Show-Info ('运行器目录  : ' + $det.Target)
+            Show-Info '安装方式    : VISE（plugins）'
+        } else {
+            $script:GuiTargetLabel.Text = ('安装目标：' + $det.Native.ModsDir)
+            Show-Info ('启动器文件夹: ' + $Folder)
+            Show-Info ('mods 目录   : ' + $det.Native.ModsDir)
+            Show-Info ('识别类型    : ' + $det.Native.Kind)
+        }
+        Show-Info '确认无误后点「开始安装」。'
+        $script:GuiInstallBtn.BackColor = [System.Drawing.Color]::FromArgb(0, 120, 78)
+        $script:GuiInstallBtn.ForeColor = [System.Drawing.Color]::White
+        $script:GuiInstallBtn.Enabled = $true
+    } catch {
+        $script:GuiLoaderLabel.Text = ('未识别：' + $_.Exception.Message)
+        $script:GuiLoaderLabel.ForeColor = [System.Drawing.Color]::FromArgb(190, 40, 40)
+        $script:GuiTargetLabel.Text = '安装目标：—'
+        $script:GuiInstallBtn.Enabled = $false
+        $script:GuiInstallBtn.BackColor = [System.Drawing.Color]::FromArgb(176, 182, 190)
+        Append-GuiLog ('[提示] ' + $_.Exception.Message)
+    }
+}
+
+function Show-InstallerGui([string]$InitialTarget) {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+    try { [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false) } catch {}
+
+    $script:GuiMode = $true
+    $script:GuiInitialTarget = $InitialTarget
+    $script:SelectedFolder = ''
+    $script:Detected = $null
+
+    $form = New-Object System.Windows.Forms.Form
+    $script:GuiForm = $form
+    $form.Text = 'GtaSub 原生版安装器'
+    $form.StartPosition = 'CenterScreen'
+    $form.FormBorderStyle = 'FixedSingle'
+    $form.MaximizeBox = $false
+    $form.ShowIcon = $false
+    $form.ClientSize = New-Object System.Drawing.Size(720, 560)
+    $form.BackColor = [System.Drawing.Color]::FromArgb(245, 247, 250)
+    $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5)
+
+    $fontSub = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+    $fontBold = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
+    $fontLog = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+
+    $header = New-Object System.Windows.Forms.Panel
+    $header.Location = New-Object System.Drawing.Point(0, 0)
+    $header.Size = New-Object System.Drawing.Size(720, 84)
+    $header.BackColor = [System.Drawing.Color]::FromArgb(21, 31, 50)
+
+    $lblTitle = New-Object System.Windows.Forms.Label
+    $lblTitle.Text = 'GtaSub 原生版安装器'
+    $lblTitle.ForeColor = [System.Drawing.Color]::White
+    $lblTitle.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 16, [System.Drawing.FontStyle]::Bold)
+    $lblTitle.AutoSize = $true
+    $lblTitle.BackColor = [System.Drawing.Color]::Transparent
+    $lblTitle.Location = New-Object System.Drawing.Point(26, 14)
+
+    $lblSub = New-Object System.Windows.Forms.Label
+    $lblSub.Text = '选一次启动器文件夹，自动识别 VISE / ViceHook 并安装'
+    $lblSub.ForeColor = [System.Drawing.Color]::FromArgb(190, 200, 215)
+    $lblSub.Font = $fontSub
+    $lblSub.AutoSize = $true
+    $lblSub.BackColor = [System.Drawing.Color]::Transparent
+    $lblSub.Location = New-Object System.Drawing.Point(28, 49)
+
+    $header.Controls.Add($lblTitle)
+    $header.Controls.Add($lblSub)
+
+    $lblStep = New-Object System.Windows.Forms.Label
+    $lblStep.Text = '1. 选择启动器文件夹'
+    $lblStep.Font = $fontBold
+    $lblStep.AutoSize = $true
+    $lblStep.Location = New-Object System.Drawing.Point(26, 102)
+
+    $pathBox = New-Object System.Windows.Forms.TextBox
+    $script:GuiPathBox = $pathBox
+    $pathBox.Location = New-Object System.Drawing.Point(26, 128)
+    $pathBox.Size = New-Object System.Drawing.Size(542, 28)
+    $pathBox.ReadOnly = $true
+    $pathBox.BackColor = [System.Drawing.Color]::White
+    $pathBox.BorderStyle = 'FixedSingle'
+
+    $btnChoose = New-Object System.Windows.Forms.Button
+    $script:GuiChooseBtn = $btnChoose
+    $btnChoose.Text = '选择文件夹...'
+    $btnChoose.Location = New-Object System.Drawing.Point(578, 126)
+    $btnChoose.Size = New-Object System.Drawing.Size(116, 32)
+    $btnChoose.UseVisualStyleBackColor = $true
+    $btnChoose.Cursor = [System.Windows.Forms.Cursors]::Hand
+
+    $lblHint = New-Object System.Windows.Forms.Label
+    $lblHint.Text = "支持 VODKA、LarpCity / LARP、VIctory、Darner 等启动器。`r`n安装器会按启动器实际加载方式（VISE 或 ViceHook / 原生 mods）自动安装。"
+    $lblHint.Font = $fontSub
+    $lblHint.ForeColor = [System.Drawing.Color]::FromArgb(105, 112, 124)
+    $lblHint.AutoSize = $false
+    $lblHint.Location = New-Object System.Drawing.Point(26, 162)
+    $lblHint.Size = New-Object System.Drawing.Size(668, 34)
+
+    $lblResult = New-Object System.Windows.Forms.Label
+    $lblResult.Text = '检测结果'
+    $lblResult.Font = $fontBold
+    $lblResult.AutoSize = $true
+    $lblResult.Location = New-Object System.Drawing.Point(26, 204)
+
+    $loaderLabel = New-Object System.Windows.Forms.Label
+    $script:GuiLoaderLabel = $loaderLabel
+    $loaderLabel.Text = '加载方式：尚未选择启动器文件夹'
+    $loaderLabel.ForeColor = [System.Drawing.Color]::FromArgb(105, 112, 124)
+    $loaderLabel.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9.5, [System.Drawing.FontStyle]::Bold)
+    $loaderLabel.AutoSize = $false
+    $loaderLabel.Location = New-Object System.Drawing.Point(26, 228)
+    $loaderLabel.Size = New-Object System.Drawing.Size(668, 42)
+
+    $targetLabel = New-Object System.Windows.Forms.Label
+    $script:GuiTargetLabel = $targetLabel
+    $targetLabel.Text = '安装目标：—'
+    $targetLabel.ForeColor = [System.Drawing.Color]::FromArgb(70, 78, 92)
+    $targetLabel.AutoSize = $false
+    $targetLabel.Location = New-Object System.Drawing.Point(26, 274)
+    $targetLabel.Size = New-Object System.Drawing.Size(668, 24)
+
+    $lblLogTitle = New-Object System.Windows.Forms.Label
+    $lblLogTitle.Text = '安装日志'
+    $lblLogTitle.Font = $fontBold
+    $lblLogTitle.AutoSize = $true
+    $lblLogTitle.Location = New-Object System.Drawing.Point(26, 306)
+
+    $txtLog = New-Object System.Windows.Forms.TextBox
+    $script:GuiLogBox = $txtLog
+    $txtLog.Location = New-Object System.Drawing.Point(26, 330)
+    $txtLog.Size = New-Object System.Drawing.Size(668, 158)
+    $txtLog.Multiline = $true
+    $txtLog.ReadOnly = $true
+    $txtLog.ScrollBars = 'Vertical'
+    $txtLog.BackColor = [System.Drawing.Color]::White
+    $txtLog.BorderStyle = 'FixedSingle'
+    $txtLog.Font = $fontLog
+
+    $btnInstall = New-Object System.Windows.Forms.Button
+    $script:GuiInstallBtn = $btnInstall
+    $btnInstall.Text = '开始安装'
+    $btnInstall.Location = New-Object System.Drawing.Point(490, 506)
+    $btnInstall.Size = New-Object System.Drawing.Size(110, 38)
+    $btnInstall.Enabled = $false
+    $btnInstall.FlatStyle = 'Flat'
+    $btnInstall.FlatAppearance.BorderSize = 0
+    $btnInstall.BackColor = [System.Drawing.Color]::FromArgb(176, 182, 190)
+    $btnInstall.ForeColor = [System.Drawing.Color]::White
+    $btnInstall.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 10, [System.Drawing.FontStyle]::Bold)
+    $btnInstall.Cursor = [System.Windows.Forms.Cursors]::Hand
+
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Text = '退出'
+    $btnClose.Location = New-Object System.Drawing.Point(610, 506)
+    $btnClose.Size = New-Object System.Drawing.Size(84, 38)
+    $btnClose.UseVisualStyleBackColor = $true
+    $btnClose.Cursor = [System.Windows.Forms.Cursors]::Hand
+
+    $form.Controls.AddRange(@(
+        $header, $lblStep, $pathBox, $btnChoose, $lblHint, $lblResult,
+        $loaderLabel, $targetLabel, $lblLogTitle, $txtLog, $btnInstall, $btnClose
+    ))
+
+    $btnChoose.Add_Click({
+        try {
+            $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+            $dlg.Description = '请选择启动器文件夹：VODKA 选有 vodka.exe 的目录；LarpCity 选 Larp 或 Larp\bin；VIctory / Darner 选有启动器 exe 的目录。'
+            $dlg.ShowNewFolderButton = $false
+            if ($script:SelectedFolder -and (Test-Path -LiteralPath $script:SelectedFolder)) {
+                $dlg.SelectedPath = $script:SelectedFolder
+            }
+            if ($dlg.ShowDialog($script:GuiForm) -eq [System.Windows.Forms.DialogResult]::OK) {
+                Set-GuiFolder $dlg.SelectedPath
+            }
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show(
+                ("选择文件夹失败：`r`n" + $_.Exception.Message),
+                'GtaSub 安装器',
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Error
+            ) | Out-Null
+        }
+    })
+
+    $btnInstall.Add_Click({
+        if (-not $script:Detected) { return }
+        $script:GuiInstallBtn.Enabled = $false
+        $script:GuiInstallBtn.BackColor = [System.Drawing.Color]::FromArgb(176, 182, 190)
+        $script:GuiChooseBtn.Enabled = $false
+        $script:GuiLogBox.Clear()
+        Show-Info '开始安装...'
+        Show-Info ''
+        try { $script:GuiForm.Refresh(); [System.Windows.Forms.Application]::DoEvents() } catch {}
+        try {
+            $det = $script:Detected
+            if ($det.Mode -eq 'vise') {
+                Install-Vise $det.Target
+                $installWhere = $det.Target
+            } else {
+                Install-NativeTarget $det.Native
+                $installWhere = $det.Native.ModsDir
+            }
+            $msg = "GtaSub 已安装成功。`r`n`r`n安装位置：`r`n" + $installWhere + "`r`n`r`n请先退出游戏，再启动启动器。"
+            [System.Windows.Forms.MessageBox]::Show(
+                $msg,
+                '安装完成',
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Information
+            ) | Out-Null
+            $script:GuiInstallBtn.Text = '重新安装'
+        } catch {
+            Append-GuiLog ('[提示] 安装失败: ' + $_.Exception.Message)
+            [System.Windows.Forms.MessageBox]::Show(
+                ("安装失败：`r`n`r`n" + $_.Exception.Message),
+                '安装失败',
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Error
+            ) | Out-Null
+        } finally {
+            $script:GuiInstallBtn.Enabled = $true
+            $script:GuiInstallBtn.BackColor = [System.Drawing.Color]::FromArgb(0, 120, 78)
+            $script:GuiChooseBtn.Enabled = $true
+        }
+    })
+
+    $btnClose.Add_Click({
+        $script:GuiForm.Close()
+    })
+
+    $form.Add_Shown({
+        if ($script:GuiInitialTarget) {
+            Set-GuiFolder $script:GuiInitialTarget
+        }
+    })
+
+    [System.Windows.Forms.Application]::Run($form)
+    $script:GuiMode = $false
+}
+
+# ================= 命令行/静默模式（测试或脚本调用） =================
+if ($Cli -or $Silent -or $Mode) {
+    try {
+        Test-SourcePackage
+        if ($Mode -eq 'vodka') { $Mode = 'native' }
+
+        $running = Get-Process -Name GtaSubNative -ErrorAction SilentlyContinue
+        if ($running) {
+            Show-Warn "检测到 GtaSubNative 正在运行；建议先退出游戏再安装，否则文件可能被占用。"
+        }
+
+        $autoMode = -not $Mode
+        if (-not $Target) {
+            if ($autoMode) {
+                $desc = "请选择启动器文件夹：VODKA 选有 vodka.exe 的文件夹；LarpCity 选 Larp 或 Larp\bin；VIctory / Darner 选有对应启动器 exe 的文件夹。"
+            } elseif ($Mode -eq 'vise') {
+                $desc = "选择 VISE 所在运行器目录（可以看到 plugins、xinput1_4.dll 或 vise 相关文件）。LarpCity 是 Larp\bin，VODKA 是 vodka.exe 所在目录。"
+            } else {
+                $desc = "选择启动器文件夹：VODKA 根目录、LarpCity 的 Larp 或 Larp\bin、VIctory、Darner，或有 mods 文件夹的启动器目录。"
+            }
+            $Target = Select-FolderDialog $desc
+            if (-not $Target) {
+                Show-Info "已取消安装。"
+                exit 0
+            }
+        }
+
+        $det = $null
+        if ($autoMode) {
+            $det = Resolve-AutoTarget $Target
+            $Mode = $det.Mode
+            $Target = $det.Target
+            Write-Host ("检测结果: {0}" -f $det.Note) -ForegroundColor Cyan
+            if ($det.Mode -eq 'native') {
+                Show-Info ("目标 mods 目录: {0}" -f $det.Native.ModsDir)
+            } else {
+                Show-Info ("目标运行器目录: {0}" -f $Target)
+            }
+            if (-not $Silent) {
+                $confirm = Read-Host "按回车开始安装；输入 N 取消"
+                if ($confirm -match '^[Nn]') {
+                    Show-Info "已取消安装。"
+                    exit 0
+                }
+            }
+        }
+
+        if ($Mode -eq 'vise') {
+            Install-Vise $Target
+        } elseif ($det -and $det.Mode -eq 'native') {
+            Install-NativeTarget $det.Native
+        } else {
+            Install-Native $Target
+        }
+    } catch {
+        Write-Host ("[安装失败] " + $_.Exception.Message) -ForegroundColor Red
+        exit 1
+    }
+    exit 0
+}
+
+# ================= 图形界面模式（默认） =================
+try {
+    Show-InstallerGui -InitialTarget $Target
+} catch {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms | Out-Null
+        [System.Windows.Forms.MessageBox]::Show(
+            ("安装器界面启动失败：`r`n`r`n" + $_.Exception.Message),
+            'GtaSub 安装器',
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        ) | Out-Null
+    } catch {}
+    exit 1
+}
