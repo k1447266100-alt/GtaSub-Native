@@ -1,0 +1,7 @@
+name = "GtaSub"
+version = "1.6.9"
+author = "GtaSub"
+description = "GTA VI 原生版字幕、电台歌词与警情卡（Linux / PengVIn 原生 mod）"
+library = "libgtasub.so"
+enabled = false
+abi = "1.9"

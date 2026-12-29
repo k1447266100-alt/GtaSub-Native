@@ -8,6 +8,8 @@ GtaSub 原生版独立仓库：原生 HUD（C#）、游戏内音频探针（C++�
 
 - `native/`：Windows 原生 HUD 源码与构建脚本（`GtaSubNative.cs`、`UiTabsNative.cs`、`GtaSubUpdate.cs`、`uiexp/`）。
 - `audio-probe/`：AudioProbe 源码、头文件与编译脚本；实际部署的 `GtaSub.asi` 由 `AudioProbe.vise.cpp` 编译。
+- `linux/`：Linux / PengVIn 原生 mod 版（`libgtasub.so`、Pillow sidecar、HUD 渲染、安装脚本与测试）。
+- `audio-probe/linux/`：PengVIn 版设置面板与宿主兼容层。
 - `gamesub/`：原生版 worker 与探针解析逻辑（`veyra_worker.py`、`probe_radio.py`、`probe_speech.py` 等）及运行时 DLL。
 - `pack/`：构建原生字幕包/警用包的脚本和 manifest。
 - `data/`：原生版所需数据（字幕包、电台目录、歌曲库、探针映射、电台信息等）。
@@ -50,6 +52,25 @@ Python 侧代码不需要编译，部署到 `VODKA\mods\GtaSub\GameSub\app\games
 ## 直接部署
 
 仓库里已经带了运行所需的全部数据、运行时和二进制文件。把 `bin\GtaSub.asi` 放到 `VODKA\mods\`（VISE 则放到运行器 exe 旁的 `plugins\`，例如 `VODKA\plugins\` 或 `Larp\bin\plugins\`），再把本仓库里的 `gamesub`、`data`、`police`、`npc`、`ui`、`runtime` 和 `bin\GtaSubNative.exe` 按原目录结构放进 `VODKA\mods\GtaSub\GameSub\`（VISE 放到运行器目录的 `GtaSub\GameSub\`，例如 `VODKA\GtaSub\GameSub\` 或 `Larp\bin\GtaSub\GameSub\`，ASI 会自动拉起 exe 并定位 `AudioProbe.state`，不需要设环境变量）即可（`data` 内容对应 `GameSub` 根目录文件）。`GameSub\native.mode` 必须保留，worker 靠它进入原生探针模式。发布包根目录带 `安装.exe` / `install.ps1`：双击 `安装.exe` 会打开图形界面（无命令行窗口），普通用户只需选一次启动器文件夹，安装器会按运行器实际加载方式（VISE `plugins` 或原生 mods / ViceHook）自动选择安装目录，支持 VODKA、LarpCity / LARP、VIctory、Darner 及带 `mods` 目录的其他启动器。
+
+## Linux / PengVIn 版
+
+Linux 版是 **PengVIn 原生 mod**（不是 Wine / Proton 外挂版），支持对白/电台主字幕、NPC 路人字幕、警情卡与警用窄字幕、中间上方警用副条、右侧歌词（固定框分页 / 英文横向滚动 / 弧形滚轮）以及 Windows 版同款左右对齐设置。
+
+- 源码与安装说明：`linux/README.md`
+- 构建：`./linux/build_linux.sh`，产物在 `dist/GtaSub-PengVIn/`
+- 打包：`tar -C dist --transform 's,^GtaSub-PengVIn,GtaSub,' -czf dist/GtaSub-PengVIn-1.6.9-linux-x64.tar.gz GtaSub-PengVIn`
+- 发布包：GitHub Release `v1.6.9` 附件 `GtaSub-PengVIn-1.6.9-linux-x64.tar.gz`，夸克网盘「Linux版」文件夹同步
+
+普通用户安装（Debian / Ubuntu 示例）：
+
+```bash
+sudo apt install python3-pil fonts-noto-cjk
+tar -xzf GtaSub-PengVIn-1.6.9-linux-x64.tar.gz
+./GtaSub/install.sh
+```
+
+然后在 PengVIn Launcher → **Mods** 中启用 GtaSub 后启动游戏；设置入口在游戏内 暂停 → 设置 → PengVIn → Mods → GtaSub。
 
 ## 说明
 
