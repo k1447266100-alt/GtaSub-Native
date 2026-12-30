@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet('', 'native', 'vise', 'vodka')]
     [string]$Mode = '',
     [string]$Target = '',
