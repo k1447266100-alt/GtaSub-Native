@@ -252,6 +252,155 @@ function Test-VisePresent([string]$RunnerRoot, [string]$PluginDir) {
     return $false
 }
 
+function Get-ViseIniSetting([string]$IniPath, [string]$Key) {
+    if (-not $IniPath -or -not (Test-Path -LiteralPath $IniPath -PathType Leaf)) { return $null }
+    try {
+        $inSection = $false
+        foreach ($raw in Get-Content -LiteralPath $IniPath -Encoding UTF8) {
+            $line = ([string]$raw).Trim()
+            if ($line -match '^\[(.+)\]$') {
+                $inSection = ($Matches[1].Trim() -ieq 'vise')
+                continue
+            }
+            if (-not $inSection) { continue }
+            if ($line -match ('^' + [regex]::Escape($Key) + '\s*=\s*(.*)$')) {
+                $v = $Matches[1].Trim()
+                if ($v -match '^"(.*)"$') { $v = $Matches[1] }
+                if ($v -match '^''(.*)''$') { $v = $Matches[1] }
+                return $v.Trim()
+            }
+        }
+    } catch {}
+    return $null
+}
+
+function Resolve-ViseRelativeDir([string]$Root, [string]$Relative) {
+    if (-not $Root -or -not $Relative) { return $null }
+    $rel = $Relative.Trim().Replace('/', '\')
+    if ([IO.Path]::IsPathRooted($rel)) { return $null }
+    if ($rel -match '(^|\\)\.\.(\\|$)') { return $null }
+    try {
+        $full = [IO.Path]::GetFullPath((Join-Path $Root $rel))
+        $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+        if ($full.TrimEnd('\') -ieq $rootFull) { return $null }
+        if (-not $full.StartsWith($rootFull + '\', [StringComparison]::OrdinalIgnoreCase)) { return $null }
+        return $full
+    } catch { return $null }
+}
+
+function Test-LmbRoot([string]$Dir) {
+    if (-not $Dir) { return $false }
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return $false }
+    try { $full = (Resolve-Path -LiteralPath $Dir).Path } catch { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $full 'larp.exe') -PathType Leaf)) { return $false }
+    if (Test-Path -LiteralPath (Join-Path $full 'lmb.toml') -PathType Leaf) { return $true }
+    $launcher = Get-ChildItem -LiteralPath $full -Filter 'larp-launcher*.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($launcher) { return $true }
+    return $false
+}
+
+function Get-LmbRootForRunner([string]$RunnerRoot) {
+    if (-not $RunnerRoot) { return $null }
+    try { $full = (Resolve-Path -LiteralPath $RunnerRoot).Path } catch { return $null }
+    if (Test-LmbRoot $full) { return $full }
+    if ((Split-Path -Leaf $full) -ieq 'bin') {
+        $parent = Split-Path -Parent $full
+        if (Test-LmbRoot $parent) { return $parent }
+    }
+    return $null
+}
+
+function Repair-LmbViseLayout([string]$LmbRoot) {
+    if (-not $LmbRoot) { return }
+    $bin = Join-Path $LmbRoot 'bin'
+    $src = $null
+    if (Test-Path -LiteralPath (Join-Path $bin 'vise_core.dll') -PathType Leaf) { $src = $bin }
+    elseif (Test-Path -LiteralPath (Join-Path $LmbRoot 'vise_core.dll') -PathType Leaf) { $src = $LmbRoot }
+    if (-not $src) {
+        Show-Warn "识别到 LMB，但没有找到 VISE 核心文件（bin 或根目录都没有 vise_core.dll），请先在 LMB 模组页确认 VISE 已安装。"
+        return
+    }
+
+    $copied = @()
+    foreach ($f in @('xinput1_4.dll', 'vise_core.dll', 'ViceHook.dll')) {
+        $dstFile = Join-Path $LmbRoot $f
+        $srcFile = Join-Path $src $f
+        if (-not (Test-Path -LiteralPath $dstFile -PathType Leaf)) {
+            if (Test-Path -LiteralPath $srcFile -PathType Leaf) {
+                Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+                $copied += $f
+            }
+        }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $LmbRoot 'xinput1_4.dll') -PathType Leaf)) {
+        if (Test-Path -LiteralPath (Join-Path $bin 'xinput1_4.dll.off') -PathType Leaf) {
+            Show-Warn "LMB 的 VISE Loader 目前处于暂停状态（bin\xinput1_4.dll.off）；安装后请在 LMB 模组页把 VISE Loader 打开再启动游戏。"
+        }
+    }
+
+    $rootIni = Join-Path $LmbRoot 'vise.ini'
+    $binIni = Join-Path $bin 'vise.ini'
+    if (-not (Test-Path -LiteralPath $rootIni -PathType Leaf) -and (Test-Path -LiteralPath $binIni -PathType Leaf)) {
+        Copy-Item -LiteralPath $binIni -Destination $rootIni -Force
+    }
+
+    $defaults = @{}
+    if (Test-Path -LiteralPath (Join-Path $bin 'plugins') -PathType Container) { $defaults['plugins_dir'] = 'bin/plugins' }
+    if (Test-Path -LiteralPath (Join-Path $bin 'scripts') -PathType Container) { $defaults['scripts_dir'] = 'bin/scripts' }
+    if (Test-Path -LiteralPath (Join-Path $bin 'profiles') -PathType Container) { $defaults['profiles_dir'] = 'bin/profiles' }
+
+    $lines = @()
+    if (Test-Path -LiteralPath $rootIni -PathType Leaf) {
+        $lines = @(Get-Content -LiteralPath $rootIni -Encoding UTF8 | ForEach-Object { [string]$_ })
+    } else {
+        $lines = @('[vise]')
+    }
+
+    $existing = @{}
+    $inSection = $false
+    foreach ($raw in $lines) {
+        $line = ([string]$raw).Trim()
+        if ($line -match '^\[(.+)\]$') {
+            $inSection = ($Matches[1].Trim() -ieq 'vise')
+            continue
+        }
+        if (-not $inSection) { continue }
+        if ($line -match '^([A-Za-z0-9_]+)\s*=') {
+            $existing[$Matches[1].ToLowerInvariant()] = $true
+        }
+    }
+    $missing = @()
+    foreach ($k in @($defaults.Keys | Sort-Object)) {
+        if (-not $existing.ContainsKey($k.ToLowerInvariant())) {
+            $missing += ("{0} = {1}" -f $k, $defaults[$k])
+        }
+    }
+    if ($missing.Count -gt 0) {
+        $out = New-Object System.Collections.Generic.List[string]
+        $inserted = $false
+        foreach ($raw in $lines) {
+            $line = ([string]$raw).Trim()
+            $out.Add([string]$raw)
+            if (-not $inserted -and $line -match '^\[(.+)\]$' -and $Matches[1].Trim() -ieq 'vise') {
+                foreach ($m in $missing) { $out.Add($m) }
+                $inserted = $true
+            }
+        }
+        if (-not $inserted) {
+            if ($out.Count -gt 0 -and $out[$out.Count - 1].Trim() -ne '') { $out.Add('') }
+            $out.Add('[vise]')
+            foreach ($m in $missing) { $out.Add($m) }
+        }
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [IO.File]::WriteAllLines($rootIni, $out.ToArray(), $utf8NoBom)
+    }
+
+    if ($copied.Count -gt 0) {
+        Show-Info ("已自动补齐 LMB 的 VISE 加载入口到根目录: {0}" -f ($copied -join ', '))
+    }
+    Show-Info ("LMB 的 VISE 目录配置: {0}" -f (Join-Path $LmbRoot 'vise.ini'))
+}
+
 function Get-ViseRunnerDir([string]$Selected) {
     if (-not (Test-Path -LiteralPath $Selected -PathType Container)) { return $null }
     $dir = (Resolve-Path -LiteralPath $Selected).Path
@@ -359,8 +508,15 @@ function Resolve-ViseTargets([string]$Selected) {
         $pluginDir = $dir
     } else {
         $pluginDir = Join-Path $runnerRoot 'plugins'
+        $iniPluginDir = Get-ViseIniSetting (Join-Path $runnerRoot 'vise.ini') 'plugins_dir'
+        if ($iniPluginDir) {
+            $resolvedPluginDir = Resolve-ViseRelativeDir $runnerRoot $iniPluginDir
+            if ($resolvedPluginDir) { $pluginDir = $resolvedPluginDir }
+        }
     }
-    return @{ Root = $runnerRoot; PluginDir = $pluginDir; AppDir = (Join-Path $runnerRoot 'GtaSub') }
+    $appBase = Split-Path -Parent $pluginDir
+    if (-not $appBase) { $appBase = $runnerRoot }
+    return @{ Root = $runnerRoot; PluginDir = $pluginDir; AppDir = (Join-Path $appBase 'GtaSub') }
 }
 
 function Resolve-NativeTargets([string]$Selected) {
@@ -549,7 +705,8 @@ function Resolve-AutoTarget([string]$Selected) {
     $vrunner = Get-ViseRunnerDir $dir
     if ($vrunner) {
         $brand = ''
-        if (Test-Path -LiteralPath (Join-Path $vrunner 'vodka.exe') -PathType Leaf) { $brand = '（VODKA）' }
+        if (Get-LmbRootForRunner $vrunner) { $brand = '（LMB）' }
+        elseif (Test-Path -LiteralPath (Join-Path $vrunner 'vodka.exe') -PathType Leaf) { $brand = '（VODKA）' }
         elseif (Test-Path -LiteralPath (Join-Path $vrunner 'larp.exe') -PathType Leaf) { $brand = '（LarpCity）' }
         elseif (Test-Path -LiteralPath (Join-Path $vrunner 'victory.exe') -PathType Leaf) { $brand = '（VIctory）' }
         elseif (Test-Path -LiteralPath (Join-Path $vrunner 'darner.exe') -PathType Leaf) { $brand = '（Darner）' }
@@ -601,6 +758,12 @@ function Install-Native([string]$Selected) {
 
 function Install-Vise([string]$Selected) {
     $t = Resolve-ViseTargets $Selected
+    $lmbRoot = Get-LmbRootForRunner $t.Root
+    if ($lmbRoot) {
+        Show-Info ("识别到 LMB 启动器: {0}" -f $lmbRoot)
+        Repair-LmbViseLayout $lmbRoot
+        $t = Resolve-ViseTargets $Selected
+    }
     Show-Info ("运行器目录: {0}" -f $t.Root)
     Show-Info ("插件目录  : {0}" -f $t.PluginDir)
     Show-Info "安装方式  : VISE 加载器（plugins）"
@@ -774,7 +937,7 @@ function Show-InstallerGui([string]$InitialTarget) {
     $btnChoose.Cursor = [System.Windows.Forms.Cursors]::Hand
 
     $lblHint = New-Object System.Windows.Forms.Label
-    $lblHint.Text = "支持 VODKA、LarpCity / LARP、VIctory、Darner 等启动器。`r`nCoroq 用户选中 Coroq 文件夹时会弹出 ViceHook 手动安装提示；安装器会按实际加载方式自动安装。"
+    $lblHint.Text = "支持 VODKA、LarpCity / LARP、LMB、VIctory、Darner 等启动器。`r`nCoroq 用户选中 Coroq 文件夹时会弹出 ViceHook 手动安装提示；安装器会按实际加载方式自动安装。"
     $lblHint.Font = $fontSub
     $lblHint.ForeColor = [System.Drawing.Color]::FromArgb(105, 112, 124)
     $lblHint.AutoSize = $false
@@ -849,7 +1012,7 @@ function Show-InstallerGui([string]$InitialTarget) {
     $btnChoose.Add_Click({
         try {
             $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-            $dlg.Description = '请选择启动器文件夹：VODKA 选有 vodka.exe 的目录；LarpCity 选 Larp 或 Larp\bin；VIctory / Darner 选有启动器 exe 的目录。'
+            $dlg.Description = '请选择启动器文件夹：VODKA 选有 vodka.exe 的目录；LarpCity 选 Larp 或 Larp\bin；LMB 选有 larp.exe 的根目录；VIctory / Darner 选有启动器 exe 的目录。'
             $dlg.ShowNewFolderButton = $false
             if ($script:SelectedFolder -and (Test-Path -LiteralPath $script:SelectedFolder)) {
                 $dlg.SelectedPath = $script:SelectedFolder
