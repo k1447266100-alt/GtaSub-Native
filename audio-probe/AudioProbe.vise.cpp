@@ -1147,7 +1147,6 @@ struct RadioWatch {
     uint32_t lastPos = 0;
     uint64_t lastTick = 0;
     bool active = false;
-    bool bound = false;
 };
 static RadioWatch g_radioWatch[1280];
 
@@ -1332,8 +1331,6 @@ static void scanRadioChannels(uintptr_t base, uint64_t tick, int* activeOut = nu
         }
         uint32_t stream = header[9] & 0x1fffffff;
         uint32_t signature = header[5] ^ header[7] ^ header[12] ^ header[13];
-        uint32_t objState = 0;
-        bool bound = channelVoiceBound(pool.objects + (uintptr_t)ch * pool.stride, &objState);
         struct { uint32_t reserved, samples, levels, format; } cursor{};
         if (!readMemRaw(base + CURSORS + (uintptr_t)ch * 16, &cursor, sizeof cursor)) { w.active = false; continue; }
         if (cursor.samples == 0xFFFFFFFF || !(cursor.format & (1u << 19))) { w.active = false; continue; }
@@ -1346,11 +1343,10 @@ static void scanRadioChannels(uintptr_t base, uint64_t tick, int* activeOut = nu
             w.active = true; w.bank = pair[0]; w.index = pair[1]; w.stream = stream; w.signature = signature;
             static LONG s_playLogs = 0;
             if (InterlockedIncrement(&s_playLogs) <= 600)
-                logLine("RADIOPLAY ch=%u bank=%u idx=%u stream=%08x sig=%08x pos=%u rate=%u chn=%u station=%08x bound=%d tick=%llu",
+                logLine("RADIOPLAY ch=%u bank=%u idx=%u stream=%08x sig=%08x pos=%u rate=%u chn=%u station=%08x tick=%llu",
                         ch, pair[0], pair[1], stream, signature, pos, rate, channels,
-                        (uint32_t)g_liveStation, bound ? 1 : 0, (unsigned long long)tick);
+                        (uint32_t)g_liveStation, (unsigned long long)tick);
         }
-        w.bound = bound;
         w.lastPos = pos;
         w.lastTick = tick;
     }
@@ -1492,8 +1488,8 @@ static void writeState(uint32_t ns, uint32_t track, float clock, float length,
             const RadioWatch& w = g_radioWatch[ch];
             if (!w.active || w.lastTick + 2 < tick) continue;
             if (!firstPlay) fputc(',', f);
-            fprintf(f, "{\"c\":%u,\"s\":%u,\"g\":%u,\"p\":%u,\"b\":%d,\"t\":%llu}",
-                    ch, w.stream, w.signature, w.lastPos, w.bound ? 1 : 0, (unsigned long long)w.lastTick);
+            fprintf(f, "{\"c\":%u,\"s\":%u,\"g\":%u,\"p\":%u,\"t\":%llu}",
+                    ch, w.stream, w.signature, w.lastPos, (unsigned long long)w.lastTick);
             firstPlay = false;
         }
         fputs("],\"native\":{", f);
@@ -2071,11 +2067,11 @@ static void scriptMain() {
             uint64_t lv = callNative1(0xbd161dcea2827a85ULL, ns);
             memcpy(&clock, &cv, 4); memcpy(&length, &lv, 4);
         }
-        // 扫描每 1Hz 都做：不只是玩家自己的电台，步行时场景音响/环境广播也要把
-        // 真正绑定了语音通道的流写进 state.playing，供 Python 用 stream hash 识别歌曲。
+        // 扫描放到拿到电台状态之后：只在原生电台激活时做，且降到 1Hz（每 2 tick）,
+        // 避免车内/城市大量音频通道时拖慢游戏脚本线程。
         static LONGLONG scanSumUs = 0, scanMaxUs = 0;
         static LONG scanRuns = 0, scanActiveMax = 0;
-        if ((tick & 1) == 0) {
+        if (ns && started && (tick & 1) == 0) {
             LARGE_INTEGER freq{}, t0{}, t1{};
             QueryPerformanceFrequency(&freq);
             QueryPerformanceCounter(&t0);

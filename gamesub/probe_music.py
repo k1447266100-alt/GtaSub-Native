@@ -168,7 +168,6 @@ class ProbeMusic:
         self._pack_path = Path(__file__).resolve().parents[2] / 'gtasub_subs.pack.sqlite'
         self._pack_db = None
         self._pack_tracks = None
-        self._stream_tracks = None
         self._program_stations = None
         self._program_durs = None
         self._last_good = 0.0
@@ -389,107 +388,6 @@ class ProbeMusic:
                 return True
         return False
 
-    def _ensure_stream_map(self):
-        """stream hash -> 单曲 id；曲库 game_recording.audio[].stream 与 WAVE_POOL 流头一致。"""
-        if self._stream_tracks is not None:
-            return
-        self._open()
-        mapping = {}
-        if self._pack_db is not None:
-            try:
-                blob = self._pack_db.execute(
-                    "SELECT data FROM track_data WHERE cat='music'").fetchone()
-                rows = json.loads(zlib.decompress(blob[0]).decode('utf-8')) if blob else []
-                for aid, _title, _dur, meta_raw in rows:
-                    try:
-                        meta = json.loads(meta_raw or '{}')
-                    except (TypeError, ValueError):
-                        continue
-                    for audio in ((meta.get('game_recording') or {}).get('audio') or []):
-                        try:
-                            stream = int(str(audio.get('stream') or ''), 16)
-                        except (TypeError, ValueError):
-                            continue
-                        if stream in mapping and mapping[stream] != aid:
-                            mapping[stream] = None  # 哈希碰撞，宁可不认
-                        else:
-                            mapping[stream] = aid
-            except (sqlite3.Error, ValueError, zlib.error):
-                mapping = {}
-        self._stream_tracks = mapping
-
-    def _world_snapshot(self, state, now_us):
-        """步行/场景音响：没有玩家自己的电台时，用绑定了语音通道的活跃流识别歌曲。"""
-        plays = state.get('playing')
-        if not isinstance(plays, list) or not plays:
-            return None
-        self._ensure_stream_map()
-        if not self._stream_tracks:
-            return None
-        try:
-            now_tick = int(state.get('tick') or 0)
-        except (TypeError, ValueError):
-            now_tick = 0
-        candidates = {}
-        for entry in plays:
-            try:
-                if int(entry.get('b') or 0) != 1:
-                    continue  # 仅后台预读/未绑定出声的通道不能拿来报歌
-                t = int(entry.get('t') if entry.get('t') is not None else now_tick)
-                if now_tick and (now_tick - t > 4 or now_tick - t < -1):
-                    continue
-                stream = int(entry.get('s'))
-                pos = float(entry.get('p') or 0) / 1000.0
-            except (AttributeError, TypeError, ValueError):
-                continue
-            tid = self._stream_tracks.get(stream)
-            if tid:
-                candidates.setdefault(tid, []).append(pos)
-        if len(candidates) != 1:
-            return None  # 同时有多路不同歌曲时不猜，避免串台
-        track_hex, positions = next(iter(candidates.items()))
-        item = self._track(track_hex)
-        if not item:
-            return None
-        position = min(positions)
-        duration = max(float(item[3] or 0), position)
-        if not item[4] or position < 0 or position > duration + 2.0:
-            return None
-        return self._snapshot_from_item(track_hex, item, position, duration,
-                                        False, True, now_us)
-
-    def _snapshot_from_item(self, track_hex, item, position, length,
-                            own_radio, native_audible, now_us):
-        title, artist, instrumental, duration, cues = item
-        duration = max(duration, length)
-        if not cues or position > duration + 2.0:
-            return None
-        following = bisect_right(cues, position, key=lambda cue: cue[0])
-
-        def has_text(i):
-            return any((text or '').strip() for text in cues[i][2:4])
-
-        current = next((i for i in range(following - 1, -1, -1)
-                        if position < cues[i][1] and has_text(i)), -1)
-        if current >= 0:
-            indices = range(max(0, current - 1), min(len(cues), current + 2))
-        else:
-            before = next((i for i in range(following - 1, -1, -1) if has_text(i)), None)
-            after = next((i for i in range(following, len(cues)) if has_text(i)), None)
-            indices = [i for i in (before, after) if i is not None]
-        window = []
-        for i in indices:
-            a, b, original, translation, _ = cues[i]
-            window.append(dict(index=i, start_seconds=a, end_seconds=b,
-                               original=lyric_text(original), translation=lyric_text(translation)))
-        remaining = max(0.0, duration - position)
-        self._last_snapshot = dict(
-            title=title, artist=artist, instrumental=instrumental, audio_id=track_hex,
-            current_index=current, cues=window, position_seconds=round(position, 3),
-            native_own=own_radio, native_audible=native_audible,
-            playout_us=now_us, valid_until_us=round(now_us + remaining * 1_000_000))
-        return self._last_snapshot
-
     def snapshot(self, now_us=None):
         """Return a music snapshot dict, or None when no radio song is playing."""
         now_us = int(now_us if now_us is not None else time.perf_counter_ns() // 1000)
@@ -518,7 +416,7 @@ class ProbeMusic:
         if track and track == self._blocked_track and station_id != self._blocked_ns:
             return None
         if not station_id or not state.get('started'):
-            return self._world_snapshot(state, now_us)
+            return None
         if state.get('retune') and state.get('tuned') != state.get('ns'):
             return None
         position = float(state.get('clock', -1))
@@ -542,6 +440,7 @@ class ProbeMusic:
             if not item:
                 return None
             length = max(float(item[3] or 0), position)
+        title, artist, instrumental, duration, cues = item
         # 是否玩家自己放的：车内电台，或步行用耳机听电台（步行时 station/on 为 0，
         # 但玩家自己的耳机电台仍会给出 ns + started）；下车后电台停止时 started 会变 0
         try:
@@ -553,5 +452,31 @@ class ProbeMusic:
         # 游戏里真的有一条电台音频流在输出（不是下车/停播后残留的全局电台时钟）
         plays = state.get('playing')
         native_audible = isinstance(plays, list) and len(plays) > 0
-        return self._snapshot_from_item(track_hex, item, position, length,
-                                        own_radio, native_audible, now_us)
+        duration = max(duration, length)
+        if not cues or position > duration + 2.0:
+            return None
+        following = bisect_right(cues, position, key=lambda cue: cue[0])
+
+        def has_text(i):
+            return any((text or '').strip() for text in cues[i][2:4])
+
+        current = next((i for i in range(following - 1, -1, -1)
+                        if position < cues[i][1] and has_text(i)), -1)
+        if current >= 0:
+            indices = range(max(0, current - 1), min(len(cues), current + 2))
+        else:
+            before = next((i for i in range(following - 1, -1, -1) if has_text(i)), None)
+            after = next((i for i in range(following, len(cues)) if has_text(i)), None)
+            indices = [i for i in (before, after) if i is not None]
+        window = []
+        for i in indices:
+            a, b, original, translation, _ = cues[i]
+            window.append(dict(index=i, start_seconds=a, end_seconds=b,
+                               original=lyric_text(original), translation=lyric_text(translation)))
+        remaining = max(0.0, duration - position)
+        self._last_snapshot = dict(
+            title=title, artist=artist, instrumental=instrumental, audio_id=track_hex,
+            current_index=current, cues=window, position_seconds=round(position, 3),
+            native_own=own_radio, native_audible=native_audible,
+            playout_us=now_us, valid_until_us=round(now_us + remaining * 1_000_000))
+        return self._last_snapshot
