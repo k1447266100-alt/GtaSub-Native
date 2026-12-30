@@ -1,4 +1,4 @@
-﻿param(
+param(
     [ValidateSet('', 'native', 'vise', 'vodka')]
     [string]$Mode = '',
     [string]$Target = '',
@@ -519,6 +519,21 @@ function Resolve-ViseTargets([string]$Selected) {
     return @{ Root = $runnerRoot; PluginDir = $pluginDir; AppDir = (Join-Path $appBase 'GtaSub') }
 }
 
+function Get-TequilaNativeInfo([string]$Root) {
+    if (-not $Root) { return $null }
+    $r = $Root
+    try { $r = (Resolve-Path -LiteralPath $Root -ErrorAction Stop).Path } catch { return $null }
+    $leaf = Split-Path -Leaf $r
+    if ($leaf -ieq 'native' -and (Test-Path -LiteralPath (Join-Path $r 'tequila.exe') -PathType Leaf)) {
+        return @{ Root = (Split-Path -Parent $r); NativeDir = $r; NativeModsDir = (Join-Path $r 'mods') }
+    }
+    $nativeDir = Join-Path $r 'native'
+    if (Test-Path -LiteralPath (Join-Path $nativeDir 'tequila.exe') -PathType Leaf) {
+        return @{ Root = $r; NativeDir = $nativeDir; NativeModsDir = (Join-Path $nativeDir 'mods') }
+    }
+    return $null
+}
+
 function Resolve-NativeTargets([string]$Selected) {
     if (-not (Test-Path -LiteralPath $Selected -PathType Container)) {
         throw ("目录不存在: {0}" -f $Selected)
@@ -562,7 +577,9 @@ function Resolve-NativeTargets([string]$Selected) {
     # LarpCity / LARP：选到 Larp 根目录（里面有 bin\larp.exe）或 Larp\bin
     if (Test-Path -LiteralPath (Join-Path $dir 'bin\larp.exe') -PathType Leaf) {
         $larpRoot = $dir
-        $modsDir = Join-Path $larpRoot 'mods'
+        $cfg = Get-LauncherConfig $larpRoot
+        $modsDir = Resolve-CustomModsDir $larpRoot $cfg.CustomModsDir
+        if (-not $modsDir) { $modsDir = Join-Path $larpRoot 'mods' }
         return @{
             Root = $larpRoot
             ModsDir = $modsDir
@@ -578,7 +595,9 @@ function Resolve-NativeTargets([string]$Selected) {
         } else {
             $larpRoot = $dir
         }
-        $modsDir = Join-Path $larpRoot 'mods'
+        $cfg = Get-LauncherConfig $larpRoot
+        $modsDir = Resolve-CustomModsDir $larpRoot $cfg.CustomModsDir
+        if (-not $modsDir) { $modsDir = Join-Path $larpRoot 'mods' }
         return @{
             Root = $larpRoot
             ModsDir = $modsDir
@@ -594,7 +613,9 @@ function Resolve-NativeTargets([string]$Selected) {
         $parentRoot = Split-Path -Parent $dir
         $hasBinExe = @(Get-ChildItem -LiteralPath $dir -Filter '*.exe' -File -ErrorAction SilentlyContinue).Count -gt 0
         if ($hasBinExe -or (Test-Path -LiteralPath (Join-Path $parentRoot 'mods') -PathType Container)) {
-            $modsDir = Join-Path $parentRoot 'mods'
+            $cfg = Get-LauncherConfig $parentRoot
+            $modsDir = Resolve-CustomModsDir $parentRoot $cfg.CustomModsDir
+            if (-not $modsDir) { $modsDir = Join-Path $parentRoot 'mods' }
             return @{
                 Root = $parentRoot
                 ModsDir = $modsDir
@@ -657,6 +678,20 @@ function Resolve-NativeTargets([string]$Selected) {
             DisableNativeMods = $false
             WarnNoMods = $false
             OtherViseAsi = @(Get-OtherVisePaths $dir $modsDir)
+        }
+    }
+
+    # Tequila（龙舌兰）：native\tequila.exe 存在即识别；经典模式仍用根 mods，native 模式另外放 native\mods 入口
+    $teq = Get-TequilaNativeInfo $dir
+    if ($teq) {
+        $modsDir = Join-Path $teq.Root 'mods'
+        return @{
+            Root = $teq.Root
+            ModsDir = $modsDir
+            Kind = 'Tequila 原生 mods（ViceHook / LARP 原生）'
+            DisableNativeMods = $false
+            WarnNoMods = $false
+            OtherViseAsi = @(Get-OtherVisePaths $teq.Root $modsDir)
         }
     }
 
@@ -738,17 +773,50 @@ function Install-NativeTarget([hashtable]$t) {
 
     $appDir = Join-Path $t.ModsDir 'GtaSub'
     $asiPath = Join-Path $t.ModsDir 'GtaSub.asi'
+    $loaderPath = Join-Path $t.ModsDir 'GtaSubLoader.dll'
     Install-AppFolder $appDir
     Copy-AsiFile $asiPath
+    # 通用原生加载入口：部分启动器（如 Tequila / LARP 系）看到 ViceHook.dll 后会把同目录 .asi
+    # 交给 ViceHook 加载；但同目录 .dll 仍由启动器自己加载。放一份改名为 .dll 的自启动入口，
+    # 即使 ViceHook 不扫 GtaSub.asi，启动器也会直接加载它拉起引擎。双份同时加载时 ASI 内部单例只留一份。
+    Copy-AsiFile $loaderPath
     Verify-Install $appDir $asiPath
+    if (-not (Test-Path -LiteralPath $loaderPath -PathType Leaf)) {
+        throw ("原生加载入口复制失败: {0}" -f $loaderPath)
+    }
+
+    # Tequila（龙舌兰）native 模式另有独立 native\mods 读取目录，也放一份同名 loader 兜底
+    $teq = Get-TequilaNativeInfo $t.Root
+    $nativeLoaderPath = $null
+    if ($teq) {
+        $nativeLoaderPath = Join-Path $teq.NativeModsDir 'GtaSubLoader.dll'
+        Copy-AsiFile $nativeLoaderPath
+        $sameDir = ([IO.Path]::GetFullPath($t.ModsDir).TrimEnd('\') -ieq [IO.Path]::GetFullPath($teq.NativeModsDir).TrimEnd('\'))
+        $staleNativeEntry = Join-Path $teq.NativeModsDir 'GtaSubNative.asi'
+        if (Test-Path -LiteralPath $staleNativeEntry -PathType Leaf) {
+            Remove-Item -LiteralPath $staleNativeEntry -Force
+        }
+        $staleSameName = Join-Path $teq.NativeModsDir 'GtaSub.asi'
+        if (-not $sameDir -and (Test-Path -LiteralPath $staleSameName -PathType Leaf)) {
+            Remove-Item -LiteralPath $staleSameName -Force
+        }
+        if (-not (Test-Path -LiteralPath $nativeLoaderPath -PathType Leaf)) {
+            throw ("Tequila native 入口复制失败: {0}" -f $nativeLoaderPath)
+        }
+    }
+
     Warn-OldEnvVars
 
     Show-Info ""
     Show-Success "原生 mods 安装成功"
     Show-Info ("程序目录 : {0}" -f $appDir)
     Show-Info ("插件文件 : {0}" -f $asiPath)
+    Show-Info ("原生加载入口 : {0}" -f $loaderPath)
+    if ($nativeLoaderPath) {
+        Show-Info ("Tequila native 入口 : {0}" -f $nativeLoaderPath)
+    }
     Show-Info ("状态文件 : {0}" -f (Join-Path $t.ModsDir 'AudioProbe.state'))
-    Show-Info "请先退出游戏，再启动启动器；如果启动器有模组页，确认 GtaSub.asi 已开启。"
+    Show-Info "请先退出游戏，再启动启动器；如果启动器有模组页，确认 GtaSub.asi、GtaSubLoader.dll 已开启。"
 }
 
 function Install-Native([string]$Selected) {

@@ -168,6 +168,7 @@ class ProbeMusic:
         self._pack_path = Path(__file__).resolve().parents[2] / 'gtasub_subs.pack.sqlite'
         self._pack_db = None
         self._pack_tracks = None
+        self._stream_tracks = None
         self._program_stations = None
         self._program_durs = None
         self._last_good = 0.0
@@ -388,70 +389,78 @@ class ProbeMusic:
                 return True
         return False
 
-    def snapshot(self, now_us=None):
-        """Return a music snapshot dict, or None when no radio song is playing."""
-        now_us = int(now_us if now_us is not None else time.perf_counter_ns() // 1000)
-        state = self._read_state()
-        if not isinstance(state, dict):
-            return None
-        try:
-            age = time.time() - self.state_path.stat().st_mtime
-        except OSError:
-            return None
-        if age > 2.5:
-            return None
-        station_id = int(state.get('ns') or 0)
-        track = int(state.get('track') or 0)
-        # 切台：旧电台的歌曲 hash 常在新电台真正开始前还残留一两帧，
-        # 检测到 station 变了而 track 还是上一首时，先把旧歌封掉，避免旧歌词挂在新电台上。
-        if station_id and self._last_ns and station_id != self._last_ns and track and track == self._last_track:
-            self._blocked_track = track
-            self._blocked_ns = self._last_ns
-        if station_id:
-            self._last_ns = station_id
-        if track and track != self._blocked_track:
-            self._blocked_track = 0
-        if track:
-            self._last_track = track
-        if track and track == self._blocked_track and station_id != self._blocked_ns:
-            return None
-        if not station_id or not state.get('started'):
-            return None
-        if state.get('retune') and state.get('tuned') != state.get('ns'):
-            return None
-        position = float(state.get('clock', -1))
-        length = float(state.get('length', 0))
-        track_hex = f'{track:08x}' if track > 0 else ''
-        item = self._track(track_hex) if track_hex else None
-        if item:
-            if self._active_program_playing(state, station_id):
-                return None
-            if position < 0 or length <= 0 or position > length + 2.0:
-                return None
-        else:
-            # 节目/混音流没有单曲 hash（如全球FM的 Gilles Peterson 节目）。
-            # playing[] 里其他活动歌曲流属于别的电台，不能拿来兜底，否则会显示完全不相关的歌词；
-            # 只按节目时间表匹配已知单曲。
-            matched = self._program_song(station_id, track_hex, position)
-            if not matched:
-                return None
-            track_hex, position = matched
-            item = self._track(track_hex)
-            if not item:
-                return None
-            length = max(float(item[3] or 0), position)
-        title, artist, instrumental, duration, cues = item
-        # 是否玩家自己放的：车内电台，或步行用耳机听电台（步行时 station/on 为 0，
-        # 但玩家自己的耳机电台仍会给出 ns + started）；下车后电台停止时 started 会变 0
-        try:
-            own_radio = bool((int(state.get('ns') or 0) and state.get('started'))
-                             or (state.get('station') and state.get('on')
-                                 and int(state.get('station')) == int(state.get('ns') or 0)))
-        except (TypeError, ValueError):
-            own_radio = False
-        # 游戏里真的有一条电台音频流在输出（不是下车/停播后残留的全局电台时钟）
+    def _ensure_stream_map(self):
+        """stream hash -> 单曲 id；曲库 game_recording.audio[].stream 与 WAVE_POOL 流头一致。"""
+        if self._stream_tracks is not None:
+            return
+        self._open()
+        mapping = {}
+        if self._pack_db is not None:
+            try:
+                blob = self._pack_db.execute(
+                    "SELECT data FROM track_data WHERE cat='music'").fetchone()
+                rows = json.loads(zlib.decompress(blob[0]).decode('utf-8')) if blob else []
+                for aid, _title, _dur, meta_raw in rows:
+                    try:
+                        meta = json.loads(meta_raw or '{}')
+                    except (TypeError, ValueError):
+                        continue
+                    for audio in ((meta.get('game_recording') or {}).get('audio') or []):
+                        try:
+                            stream = int(str(audio.get('stream') or ''), 16)
+                        except (TypeError, ValueError):
+                            continue
+                        if stream in mapping and mapping[stream] != aid:
+                            mapping[stream] = None  # 哈希碰撞，宁可不认
+                        else:
+                            mapping[stream] = aid
+            except (sqlite3.Error, ValueError, zlib.error):
+                mapping = {}
+        self._stream_tracks = mapping
+
+    def _world_snapshot(self, state, now_us):
+        """步行/场景音响：没有玩家自己的电台时，用绑定了语音通道的活跃流识别歌曲。"""
         plays = state.get('playing')
-        native_audible = isinstance(plays, list) and len(plays) > 0
+        if not isinstance(plays, list) or not plays:
+            return None
+        self._ensure_stream_map()
+        if not self._stream_tracks:
+            return None
+        try:
+            now_tick = int(state.get('tick') or 0)
+        except (TypeError, ValueError):
+            now_tick = 0
+        candidates = {}
+        for entry in plays:
+            try:
+                if int(entry.get('b') or 0) != 1:
+                    continue  # 仅后台预读/未绑定出声的通道不能拿来报歌
+                t = int(entry.get('t') if entry.get('t') is not None else now_tick)
+                if now_tick and (now_tick - t > 4 or now_tick - t < -1):
+                    continue
+                stream = int(entry.get('s'))
+                pos = float(entry.get('p') or 0) / 1000.0
+            except (AttributeError, TypeError, ValueError):
+                continue
+            tid = self._stream_tracks.get(stream)
+            if tid:
+                candidates.setdefault(tid, []).append(pos)
+        if len(candidates) != 1:
+            return None  # 同时有多路不同歌曲时不猜，避免串台
+        track_hex, positions = next(iter(candidates.items()))
+        item = self._track(track_hex)
+        if not item:
+            return None
+        position = min(positions)
+        duration = max(float(item[3] or 0), position)
+        if not item[4] or position < 0 or position > duration + 2.0:
+            return None
+        return self._snapshot_from_item(track_hex, item, position, duration,
+                                        False, True, now_us)
+
+    def _snapshot_from_item(self, track_hex, item, position, length,
+                            own_radio, native_audible, now_us):
+        title, artist, instrumental, duration, cues = item
         duration = max(duration, length)
         if not cues or position > duration + 2.0:
             return None
@@ -480,3 +489,69 @@ class ProbeMusic:
             native_own=own_radio, native_audible=native_audible,
             playout_us=now_us, valid_until_us=round(now_us + remaining * 1_000_000))
         return self._last_snapshot
+
+    def snapshot(self, now_us=None):
+        """Return a music snapshot dict, or None when no radio song is playing."""
+        now_us = int(now_us if now_us is not None else time.perf_counter_ns() // 1000)
+        state = self._read_state()
+        if not isinstance(state, dict):
+            return None
+        try:
+            age = time.time() - self.state_path.stat().st_mtime
+        except OSError:
+            return None
+        if age > 2.5:
+            return None
+        station_id = int(state.get('ns') or 0)
+        track = int(state.get('track') or 0)
+        # 切台：旧电台的歌曲 hash 常在新电台真正开始前还残留一两帧，
+        # 检测到 station 变了而 track 还是上一首时，先把旧歌封掉，避免旧歌词挂在新电台上。
+        if station_id and self._last_ns and station_id != self._last_ns and track and track == self._last_track:
+            self._blocked_track = track
+            self._blocked_ns = self._last_ns
+        if station_id:
+            self._last_ns = station_id
+        if track and track != self._blocked_track:
+            self._blocked_track = 0
+        if track:
+            self._last_track = track
+        if track and track == self._blocked_track and station_id != self._blocked_ns:
+            return None
+        if not station_id or not state.get('started'):
+            return self._world_snapshot(state, now_us)
+        if state.get('retune') and state.get('tuned') != state.get('ns'):
+            return None
+        position = float(state.get('clock', -1))
+        length = float(state.get('length', 0))
+        track_hex = f'{track:08x}' if track > 0 else ''
+        item = self._track(track_hex) if track_hex else None
+        if item:
+            if self._active_program_playing(state, station_id):
+                return None
+            if position < 0 or length <= 0 or position > length + 2.0:
+                return None
+        else:
+            # 节目/混音流没有单曲 hash（如全球FM的 Gilles Peterson 节目）。
+            # playing[] 里其他活动歌曲流属于别的电台，不能拿来兜底，否则会显示完全不相关的歌词；
+            # 只按节目时间表匹配已知单曲。
+            matched = self._program_song(station_id, track_hex, position)
+            if not matched:
+                return None
+            track_hex, position = matched
+            item = self._track(track_hex)
+            if not item:
+                return None
+            length = max(float(item[3] or 0), position)
+        # 是否玩家自己放的：车内电台，或步行用耳机听电台（步行时 station/on 为 0，
+        # 但玩家自己的耳机电台仍会给出 ns + started）；下车后电台停止时 started 会变 0
+        try:
+            own_radio = bool((int(state.get('ns') or 0) and state.get('started'))
+                             or (state.get('station') and state.get('on')
+                                 and int(state.get('station')) == int(state.get('ns') or 0)))
+        except (TypeError, ValueError):
+            own_radio = False
+        # 游戏里真的有一条电台音频流在输出（不是下车/停播后残留的全局电台时钟）
+        plays = state.get('playing')
+        native_audible = isinstance(plays, list) and len(plays) > 0
+        return self._snapshot_from_item(track_hex, item, position, length,
+                                        own_radio, native_audible, now_us)

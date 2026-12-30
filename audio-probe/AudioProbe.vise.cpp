@@ -1,6 +1,7 @@
 // AudioProbe.asi v2.1 — 双加载器探针：支持 ViceHook（原有）与 VISE 0.7.1+ C ABI
 #include <windows.h>
 #include <tlhelp32.h>
+#include <shellapi.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -9,12 +10,17 @@
 #include <xaudio2.h>
 #include "vise.h"
 
+#pragma comment(lib, "shell32.lib")
+
 static HMODULE g_module = nullptr;
+static void (*pScriptRegister)(HMODULE, void (*)()) = nullptr;
 static void (*pScriptWait)(DWORD) = nullptr;
 static void (*pNativeInit)(uint64_t) = nullptr;
 static void (*pNativePush64)(uint64_t) = nullptr;
 static uint64_t* (*pNativeCall)() = nullptr;
 static BOOL (*pNativeExists)(uint64_t) = nullptr;
+static HANDLE g_instanceMutex = nullptr;
+static bool g_primaryInstance = true;
 static CRITICAL_SECTION g_logLock;
 
 static const vise_host_api_v1* g_viseHost = nullptr;
@@ -30,10 +36,22 @@ static void logLine(const char* fmt, ...) {
     if (!n || n >= MAX_PATH) return;
     wchar_t* slash = wcsrchr(path, L'\\');
     if (!slash) return;
-    wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - path), L"AudioProbe.log");
+    *slash = 0;
+    wchar_t logPath[MAX_PATH]{};
+    swprintf_s(logPath, MAX_PATH, L"%s\\AudioProbe.log", path);
+    // native\mods\GtaSubNative.asi 的日志统一写回根 mods\AudioProbe.log，和经典入口共用一个文件
+    wchar_t* modsSep = wcsrchr(path, L'\\');
+    if (modsSep && _wcsicmp(modsSep + 1, L"mods") == 0) {
+        *modsSep = 0;
+        wchar_t* nativeSep = wcsrchr(path, L'\\');
+        if (nativeSep && _wcsicmp(nativeSep + 1, L"native") == 0) {
+            *nativeSep = 0;
+            swprintf_s(logPath, MAX_PATH, L"%s\\mods\\AudioProbe.log", path);
+        }
+    }
     EnterCriticalSection(&g_logLock);
     FILE* f = nullptr;
-    if (_wfopen_s(&f, path, L"a") == 0 && f) {
+    if (_wfopen_s(&f, logPath, L"a") == 0 && f) {
         SYSTEMTIME st{};
         GetLocalTime(&st);
         fprintf(f, "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
@@ -1129,6 +1147,7 @@ struct RadioWatch {
     uint32_t lastPos = 0;
     uint64_t lastTick = 0;
     bool active = false;
+    bool bound = false;
 };
 static RadioWatch g_radioWatch[1280];
 
@@ -1313,6 +1332,8 @@ static void scanRadioChannels(uintptr_t base, uint64_t tick, int* activeOut = nu
         }
         uint32_t stream = header[9] & 0x1fffffff;
         uint32_t signature = header[5] ^ header[7] ^ header[12] ^ header[13];
+        uint32_t objState = 0;
+        bool bound = channelVoiceBound(pool.objects + (uintptr_t)ch * pool.stride, &objState);
         struct { uint32_t reserved, samples, levels, format; } cursor{};
         if (!readMemRaw(base + CURSORS + (uintptr_t)ch * 16, &cursor, sizeof cursor)) { w.active = false; continue; }
         if (cursor.samples == 0xFFFFFFFF || !(cursor.format & (1u << 19))) { w.active = false; continue; }
@@ -1325,10 +1346,11 @@ static void scanRadioChannels(uintptr_t base, uint64_t tick, int* activeOut = nu
             w.active = true; w.bank = pair[0]; w.index = pair[1]; w.stream = stream; w.signature = signature;
             static LONG s_playLogs = 0;
             if (InterlockedIncrement(&s_playLogs) <= 600)
-                logLine("RADIOPLAY ch=%u bank=%u idx=%u stream=%08x sig=%08x pos=%u rate=%u chn=%u station=%08x tick=%llu",
+                logLine("RADIOPLAY ch=%u bank=%u idx=%u stream=%08x sig=%08x pos=%u rate=%u chn=%u station=%08x bound=%d tick=%llu",
                         ch, pair[0], pair[1], stream, signature, pos, rate, channels,
-                        (uint32_t)g_liveStation, (unsigned long long)tick);
+                        (uint32_t)g_liveStation, bound ? 1 : 0, (unsigned long long)tick);
         }
+        w.bound = bound;
         w.lastPos = pos;
         w.lastTick = tick;
     }
@@ -1470,8 +1492,8 @@ static void writeState(uint32_t ns, uint32_t track, float clock, float length,
             const RadioWatch& w = g_radioWatch[ch];
             if (!w.active || w.lastTick + 2 < tick) continue;
             if (!firstPlay) fputc(',', f);
-            fprintf(f, "{\"c\":%u,\"s\":%u,\"g\":%u,\"p\":%u,\"t\":%llu}",
-                    ch, w.stream, w.signature, w.lastPos, (unsigned long long)w.lastTick);
+            fprintf(f, "{\"c\":%u,\"s\":%u,\"g\":%u,\"p\":%u,\"b\":%d,\"t\":%llu}",
+                    ch, w.stream, w.signature, w.lastPos, w.bound ? 1 : 0, (unsigned long long)w.lastTick);
             firstPlay = false;
         }
         fputs("],\"native\":{", f);
@@ -2049,11 +2071,11 @@ static void scriptMain() {
             uint64_t lv = callNative1(0xbd161dcea2827a85ULL, ns);
             memcpy(&clock, &cv, 4); memcpy(&length, &lv, 4);
         }
-        // 扫描放到拿到电台状态之后：只在原生电台激活时做，且降到 1Hz（每 2 tick）,
-        // 避免车内/城市大量音频通道时拖慢游戏脚本线程。
+        // 扫描每 1Hz 都做：不只是玩家自己的电台，步行时场景音响/环境广播也要把
+        // 真正绑定了语音通道的流写进 state.playing，供 Python 用 stream hash 识别歌曲。
         static LONGLONG scanSumUs = 0, scanMaxUs = 0;
         static LONG scanRuns = 0, scanActiveMax = 0;
-        if (ns && started && (tick & 1) == 0) {
+        if ((tick & 1) == 0) {
             LARGE_INTEGER freq{}, t0{}, t1{};
             QueryPerformanceFrequency(&freq);
             QueryPerformanceCounter(&t0);
@@ -2163,61 +2185,73 @@ static void launchGtaSubAt(const wchar_t* exe) {
         logLine("AUTOLAUNCH GtaSub pid=%lu exe=%ls dcomp=0", pi.dwProcessId, exe);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        return;
+    }
+    DWORD createErr = GetLastError();
+    logLine("AUTOLAUNCH fail err=%lu exe=%ls", createErr, exe);
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof sei;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = L"open";
+    sei.lpFile = exe;
+    sei.lpDirectory = wd;
+    sei.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&sei)) {
+        logLine("AUTOLAUNCH ShellExecute ok exe=%ls", exe);
+        if (sei.hProcess) CloseHandle(sei.hProcess);
     } else {
-        logLine("AUTOLAUNCH fail err=%lu exe=%ls", GetLastError(), exe);
+        logLine("AUTOLAUNCH ShellExecute fail err=%lu exe=%ls", GetLastError(), exe);
     }
 }
 
 static DWORD WINAPI launchGtaSubThread(LPVOID) {
     // 加载本 ASI 时顺带拉起字幕界面（GtaSub 是独立进程，不能在游戏进程里跑）。
     // 不限定 VODKA：按 ASI 所在目录、所在进程目录逐级向上找 GtaSub\GtaSubNative.exe、
-    // mods\GtaSub\GtaSubNative.exe（VISE / 常见 mods 布局）或 GtaSubNative.exe，
-    // 再回退旧外挂 GtaSub.exe；也支持环境变量 GAMESUB_EXE 直接指定 exe 路径。
+    // mods\GtaSub\GtaSubNative.exe（Tequila native / VISE / 常见 mods 布局）或
+    // GtaSubNative.exe，再回退旧外挂 GtaSub.exe；也支持 GAMESUB_EXE 直接指定 exe 路径。
     Sleep(500);
     wchar_t exe[MAX_PATH]{};
     wchar_t envExe[MAX_PATH]{};
     DWORD en = GetEnvironmentVariableW(L"GAMESUB_EXE", envExe, MAX_PATH);
     if (en > 0 && en < MAX_PATH && fileExistsW(envExe)) wcscpy_s(exe, MAX_PATH, envExe);
+    wchar_t modPath[MAX_PATH]{};
+    DWORD modN = GetModuleFileNameW(g_module, modPath, MAX_PATH);
+    wchar_t procPath[MAX_PATH]{};
+    DWORD procN = GetModuleFileNameW(nullptr, procPath, MAX_PATH);
     if (!exe[0]) {
-        wchar_t bases[10][MAX_PATH]{};
+        wchar_t bases[16][MAX_PATH]{};
         int nb = 0;
-        wchar_t modPath[MAX_PATH]{};
-        DWORD n = GetModuleFileNameW(g_module, modPath, MAX_PATH);
-        if (n && n < MAX_PATH && dirOfFile(modPath, bases[nb], MAX_PATH)) nb++;
-        wchar_t procPath[MAX_PATH]{};
-        DWORD pn = GetModuleFileNameW(nullptr, procPath, MAX_PATH);
-        if (pn && pn < MAX_PATH) {
-            wchar_t pd[MAX_PATH]{};
-            if (dirOfFile(procPath, pd, MAX_PATH)) {
-                wcscpy_s(bases[nb++], MAX_PATH, pd);
-                wchar_t cur[MAX_PATH]{};
-                wcscpy_s(cur, MAX_PATH, pd);
-                for (int up = 0; up < 3; ++up) {
-                    wchar_t* s = wcsrchr(cur, L'\\');
-                    if (!s || s == cur + 2) break;
-                    *s = 0;
-                    wcscpy_s(bases[nb++], MAX_PATH, cur);
-                }
-            }
-        }
-        // 再把 ASI 目录逐级向上加进来
-        if (nb > 0) {
+        auto addBase = [&](const wchar_t* d) {
+            if (!d || !d[0] || nb >= 16) return;
+            for (int i = 0; i < nb; ++i) if (_wcsicmp(bases[i], d) == 0) return;
+            wcscpy_s(bases[nb++], MAX_PATH, d);
+        };
+        wchar_t pd[MAX_PATH]{};
+        if (modN && modN < MAX_PATH && dirOfFile(modPath, pd, MAX_PATH)) addBase(pd);
+        wchar_t procDir[MAX_PATH]{};
+        if (procN && procN < MAX_PATH && dirOfFile(procPath, procDir, MAX_PATH)) addBase(procDir);
+        wchar_t cwd[MAX_PATH]{};
+        DWORD cn = GetCurrentDirectoryW(MAX_PATH, cwd);
+        if (cn > 0 && cn < MAX_PATH) addBase(cwd);
+        auto addParents = [&](const wchar_t* start) {
             wchar_t cur[MAX_PATH]{};
-            wcscpy_s(cur, MAX_PATH, bases[0]);
-            for (int up = 0; up < 3 && nb < 10; ++up) {
+            if (!start || !start[0] || wcslen(start) >= MAX_PATH) return;
+            wcscpy_s(cur, MAX_PATH, start);
+            for (int up = 0; up < 3; ++up) {
                 wchar_t* s = wcsrchr(cur, L'\\');
                 if (!s || s == cur + 2) break;
                 *s = 0;
-                bool dup = false;
-                for (int i = 0; i < nb; ++i) if (_wcsicmp(bases[i], cur) == 0) dup = true;
-                if (!dup) wcscpy_s(bases[nb++], MAX_PATH, cur);
+                addBase(cur);
             }
-        }
+        };
+        if (pd[0]) addParents(pd);
+        if (procDir[0]) addParents(procDir);
         const wchar_t* rels[] = {
             L"GtaSub\\GtaSubNative.exe",
             L"GtaSub\\GtaSub.exe",
             L"mods\\GtaSub\\GtaSubNative.exe",
             L"mods\\GtaSub\\GtaSub.exe",
+            L"native\\mods\\GtaSub\\GtaSubNative.exe",
             L"GtaSubNative.exe",
             L"GtaSub.exe"
         };
@@ -2231,7 +2265,55 @@ static DWORD WINAPI launchGtaSubThread(LPVOID) {
         }
     }
     if (exe[0]) launchGtaSubAt(exe);
+    else logLine("AUTOLAUNCH exe not found asi=%ls proc=%ls", modPath, procPath);
     return 0;
+}
+
+static bool claimProcessInstance() {
+    wchar_t name[96]{};
+    swprintf_s(name, L"Local\\GtaSub.AudioProbe.Instance.%lu", GetCurrentProcessId());
+    HANDLE m = CreateMutexW(nullptr, FALSE, name);
+    if (!m) return true;  // 拿不到互斥体就放行，别把正常加载挡住
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(m);
+        return false;
+    }
+    g_instanceMutex = m;  // 进程存活期间一直持有
+    return true;
+}
+
+static bool resolveViceHookApi() {
+    HMODULE vh = GetModuleHandleW(L"ViceHook.dll");
+    auto pSR = vh ? (void (*)(HMODULE, void (*)()))GetProcAddress(vh, "scriptRegister") : nullptr;
+    auto pSW = vh ? (void (*)(DWORD))GetProcAddress(vh, "scriptWait") : nullptr;
+    auto pNI = vh ? (void (*)(uint64_t))GetProcAddress(vh, "nativeInit") : nullptr;
+    auto pNP = vh ? (void (*)(uint64_t))GetProcAddress(vh, "nativePush64") : nullptr;
+    auto pNC = vh ? (uint64_t* (*)())GetProcAddress(vh, "nativeCall") : nullptr;
+    auto pNE = vh ? (BOOL (*)(uint64_t))GetProcAddress(vh, "nativeExists") : nullptr;
+    if (!(pSR && pSW && pNI && pNP && pNC && pNE)) return false;
+    pScriptRegister = pSR;
+    pScriptWait = pSW;
+    pNativeInit = pNI;
+    pNativePush64 = pNP;
+    pNativeCall = pNC;
+    pNativeExists = pNE;
+    return true;
+}
+
+static DWORD WINAPI waitForViceHookThread(LPVOID) {
+    // Tequila native 等启动器可能先加载我们的入口、后加载 ViceHook.dll；一直等到进程退出，
+    // 期间每 1 秒查一次导出，ViceHook 一出现就注册探针，不再限定等待时间。
+    for (int i = 0; ; ++i) {
+        if (InterlockedCompareExchange(&g_scriptStarted, 0, 0) != 0) return 0;
+        if (resolveViceHookApi()) {
+            if (InterlockedCompareExchange(&g_scriptStarted, 1, 0) == 0) {
+                logLine("ViceHook loader detected after wait; registering ViceHook script");
+                pScriptRegister(g_module, scriptMain);
+            }
+            return 0;
+        }
+        Sleep(i < 20 ? 50 : 1000);
+    }
 }
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
@@ -2239,24 +2321,25 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
         g_module = module;
         DisableThreadLibraryCalls(module);
         InitializeCriticalSection(&g_logLock);
+        g_primaryInstance = claimProcessInstance();
+        logLine("GtaSub.asi loaded: instance=%s", g_primaryInstance ? "primary" : "secondary");
+        if (!g_primaryInstance) {
+            logLine("another GtaSub.asi copy already active in this process; skipping launch/register");
+            return TRUE;
+        }
         HANDLE th = CreateThread(nullptr, 0, launchGtaSubThread, nullptr, 0, nullptr);
         if (th) CloseHandle(th);
         HANDLE xt = CreateThread(nullptr, 0, xgain::diagnosticThread, nullptr, 0, nullptr);
         if (xt) CloseHandle(xt);
-        HMODULE vh = GetModuleHandleW(L"ViceHook.dll");
-        auto pScriptRegister = vh ? (void (*)(HMODULE, void (*)()))GetProcAddress(vh, "scriptRegister") : nullptr;
-        pScriptWait = vh ? (void (*)(DWORD))GetProcAddress(vh, "scriptWait") : nullptr;
-        pNativeInit = vh ? (void (*)(uint64_t))GetProcAddress(vh, "nativeInit") : nullptr;
-        pNativePush64 = vh ? (void (*)(uint64_t))GetProcAddress(vh, "nativePush64") : nullptr;
-        pNativeCall = vh ? (uint64_t* (*)())GetProcAddress(vh, "nativeCall") : nullptr;
-        pNativeExists = vh ? (BOOL (*)(uint64_t))GetProcAddress(vh, "nativeExists") : nullptr;
-        if (pScriptRegister && pScriptWait && pNativeInit && pNativePush64 && pNativeCall && pNativeExists) {
+        if (resolveViceHookApi()) {
             if (InterlockedCompareExchange(&g_scriptStarted, 1, 0) == 0) {
                 logLine("ViceHook loader detected; registering ViceHook script");
                 pScriptRegister(module, scriptMain);
             }
         } else {
-            logLine("ViceHook exports not present; waiting for VISE vise_plugin_init");
+            logLine("ViceHook exports not present yet; wait thread started, still accepting VISE vise_plugin_init");
+            HANDLE wt = CreateThread(nullptr, 0, waitForViceHookThread, nullptr, 0, nullptr);
+            if (wt) CloseHandle(wt);
         }
     }
     return TRUE;
@@ -2290,6 +2373,10 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     if (!host->register_script || !host->script_wait || !host->invoke_native || !host->target_image) {
         logLine("VISE init rejected: required host APIs missing");
         return VISE_ERR_NOT_SUPPORTED;
+    }
+    if (!g_primaryInstance) {
+        logLine("VISE init: another GtaSub.asi copy already active; skipping second registration");
+        return VISE_OK;
     }
     if (InterlockedCompareExchange(&g_scriptStarted, 0, 0) != 0) {
         logLine("VISE init: script already started by ViceHook, skipping second registration");
