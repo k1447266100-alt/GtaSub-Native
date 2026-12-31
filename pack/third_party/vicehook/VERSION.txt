@@ -1,0 +1,3 @@
+ViceHook 0.38.1 (official release, 0x000NULL/vicehook)
+SHA-256 ViceHook.dll = 6A316D709D0207E884F69C271C27BEEA58DCDBAA067037E064DF015CDA14CA65
+License: MIT, see LICENSE beside this file

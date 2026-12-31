@@ -37,7 +37,9 @@
   ],
   "root_files": [
     {"src": "E:\\xl\\GtaSub-Native\\pack\\installer\\安装.exe", "dst": "安装.exe"},
-    {"src": "E:\\xl\\GtaSub-Native\\pack\\installer\\install.ps1", "dst": "install.ps1"}
+    {"src": "E:\\xl\\GtaSub-Native\\pack\\installer\\install.ps1", "dst": "install.ps1"},
+    {"src": "E:\\xl\\GtaSub-Native\\pack\\third_party\\vicehook\\ViceHook.dll", "dst": "ViceHook.dll"},
+    {"src": "E:\\xl\\GtaSub-Native\\pack\\third_party\\vicehook\\LICENSE", "dst": "ViceHook-LICENSE.txt"}
   ],
   "require_files": [
     "GameSub\\native.mode",
@@ -51,7 +53,8 @@
   ],
   "require_root_files": [
     "安装.exe",
-    "install.ps1"
+    "install.ps1",
+    "ViceHook.dll"
   ],
   "gameSub_fallback_include": [
     "runtime/_ssl.pyd",

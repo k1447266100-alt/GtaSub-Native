@@ -51,7 +51,7 @@ Python 侧代码不需要编译，部署到 `VODKA\mods\GtaSub\GameSub\app\games
 
 ## 直接部署
 
-仓库里已经带了运行所需的全部数据、运行时和二进制文件。把 `bin\GtaSub.asi` 放到 `VODKA\mods\`（VISE 则放到运行器 exe 旁的 `plugins\`，例如 `VODKA\plugins\` 或 `Larp\bin\plugins\`），再把本仓库里的 `gamesub`、`data`、`police`、`npc`、`ui`、`runtime` 和 `bin\GtaSubNative.exe` 按原目录结构放进 `VODKA\mods\GtaSub\GameSub\`（VISE 放到运行器目录的 `GtaSub\GameSub\`，例如 `VODKA\GtaSub\GameSub\` 或 `Larp\bin\GtaSub\GameSub\`，ASI 会自动拉起 exe 并定位 `AudioProbe.state`，不需要设环境变量）即可（`data` 内容对应 `GameSub` 根目录文件）。`GameSub\native.mode` 必须保留，worker 靠它进入原生探针模式。发布包根目录带 `安装.exe` / `install.ps1`：双击 `安装.exe` 会打开图形界面（无命令行窗口），普通用户只需选一次启动器文件夹，安装器会按运行器实际加载方式（VISE `plugins` 或原生 mods / ViceHook）自动选择安装目录，支持 VODKA、LarpCity / LARP、VIctory、Darner 及带 `mods` 目录的其他启动器。
+仓库里已经带了运行所需的全部数据、运行时和二进制文件。把 `bin\GtaSub.asi` 放到 `VODKA\mods\`（VISE 则放到运行器 exe 旁的 `plugins\`，例如 `VODKA\plugins\` 或 `Larp\bin\plugins\`），再把本仓库里的 `gamesub`、`data`、`police`、`npc`、`ui`、`runtime` 和 `bin\GtaSubNative.exe` 按原目录结构放进 `VODKA\mods\GtaSub\GameSub\`（VISE 放到运行器目录的 `GtaSub\GameSub\`，例如 `VODKA\GtaSub\GameSub\` 或 `Larp\bin\GtaSub\GameSub\`，ASI 会自动拉起 exe 并定位 `AudioProbe.state`，不需要设环境变量）即可（`data` 内容对应 `GameSub` 根目录文件）。`GameSub\native.mode` 必须保留，worker 靠它进入原生探针模式。发布包根目录带 `安装.exe` / `install.ps1`：双击 `安装.exe` 会打开图形界面（无命令行窗口），普通用户只需选一次启动器文件夹，安装器会按运行器实际加载方式（VISE `plugins` 或原生 mods / ViceHook）自动选择安装目录，支持 VODKA、LarpCity / LARP、VIctory、Darner、Tequila（龙舌兰）及带 `mods` 目录的其他启动器。Tequila 下安装器会把随包内置的官方 `ViceHook.dll`（0.38.1）、`GtaSub.asi` 和 `GtaSub\` 放进 `mods`，不再放 `GtaSubLoader.dll`，并自动写好 `mods\GtaSub\GtaSub.ini` 的路径及含 `tequila,tequila-native` 的 `game_process`。
 
 ## Linux / PengVIn 版
 

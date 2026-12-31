@@ -1620,7 +1620,7 @@ static class Style
     public static bool DualTag = true;
     public static bool AutoGame = true;       // 跟随游戏自动启停
     // 认哪些进程算「游戏在跑」：进程名（支持 * 通配）或窗口标题关键词，逗号分隔，设置里可以改
-    public static string GameProcess = "gta6,gtavi,gtav,larp,jaxe,cnf,foxhound,darner,vodka";
+    public static string GameProcess = "gta6,gtavi,gtav,larp,jaxe,cnf,foxhound,darner,vodka,tequila,tequila-native";
     public static string GameTitle = "Grand Theft Auto,Vice";
     // 进程名里带这些词的一律不算游戏本体：启动器（伏特加 vodka-launcher、各类 updater）常驻不退出，
     // 不排掉就会一直判定「游戏在跑」，字幕既不跟着出现也不跟着收起。名单里写 * 通配可强制认。
@@ -17344,7 +17344,7 @@ static class Program
             string herr = SettingsForm.WriteHook(Style.LauncherCmd);
             Hud.Log("hook: 启动器脚本被覆盖，已自动补回 " + Style.LauncherCmd + (herr == null ? "" : "（失败：" + herr + "）"));
         }
-        string gameProcs = Get(ini, "game_process", "gta6,gtavi,gtav,larp,jaxe,cnf,foxhound,darner,vodka");
+        string gameProcs = Get(ini, "game_process", "gta6,gtavi,gtav,larp,jaxe,cnf,foxhound,darner,vodka,tequila,tequila-native");
         string cleaned = Program.CleanProcList(gameProcs);
         if (cleaned != gameProcs)
         {

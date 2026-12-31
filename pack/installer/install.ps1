@@ -136,6 +136,9 @@ function Test-SourcePackage {
             throw ("安装包不完整，缺少: {0}" -f $p)
         }
     }
+    if (-not (Find-BundledViceHook $script:SourceRoot)) {
+        throw "安装包不完整，缺少 ViceHook.dll（压缩包根目录，龙舌兰/Tequila 安装需要）"
+    }
 }
 
 function Install-AppFolder([string]$DestDir) {
@@ -519,19 +522,239 @@ function Resolve-ViseTargets([string]$Selected) {
     return @{ Root = $runnerRoot; PluginDir = $pluginDir; AppDir = (Join-Path $appBase 'GtaSub') }
 }
 
+function Test-TequilaRoot([string]$Dir) {
+    if (-not $Dir) { return $false }
+    if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { return $false }
+    # 龙舌兰（Tequila）根目录：全新安装（还没在启动器里开过原生模式）也带 tequila-launcher.exe / tequila.exe；
+    # 老版本可能只有 native\tequila.exe 或 native\tequila-native.exe。
+    foreach ($f in @('tequila-launcher.exe', 'tequila.exe', 'tequila-native.exe', 'tequila_native.dll')) {
+        if (Test-Path -LiteralPath (Join-Path $Dir $f) -PathType Leaf) { return $true }
+    }
+    foreach ($f in @('native\tequila.exe', 'native\tequila-native.exe')) {
+        if (Test-Path -LiteralPath (Join-Path $Dir $f) -PathType Leaf) { return $true }
+    }
+    if (Test-Path -LiteralPath (Join-Path $Dir 'ModLibrary') -PathType Container) { return $true }
+    return $false
+}
+
 function Get-TequilaNativeInfo([string]$Root) {
     if (-not $Root) { return $null }
     $r = $Root
     try { $r = (Resolve-Path -LiteralPath $Root -ErrorAction Stop).Path } catch { return $null }
     $leaf = Split-Path -Leaf $r
-    if ($leaf -ieq 'native' -and (Test-Path -LiteralPath (Join-Path $r 'tequila.exe') -PathType Leaf)) {
-        return @{ Root = (Split-Path -Parent $r); NativeDir = $r; NativeModsDir = (Join-Path $r 'mods') }
+    if (($leaf -ieq 'native') -or ($leaf -ieq 'mods')) {
+        # 选到的是 <龙舌兰>\native 或 <龙舌兰>\mods，回到龙舌兰根目录
+        $parent = Split-Path -Parent $r
+        if (-not (Test-TequilaRoot $parent)) { return $null }
+        $r = $parent
+    } elseif (-not (Test-TequilaRoot $r)) {
+        return $null
     }
     $nativeDir = Join-Path $r 'native'
-    if (Test-Path -LiteralPath (Join-Path $nativeDir 'tequila.exe') -PathType Leaf) {
-        return @{ Root = $r; NativeDir = $nativeDir; NativeModsDir = (Join-Path $nativeDir 'mods') }
+    return @{
+        Root = $r
+        NativeDir = $nativeDir
+        NativeModsDir = (Join-Path $nativeDir 'mods')
+        NativePrepared = (Test-Path -LiteralPath (Join-Path $nativeDir 'tequila.exe') -PathType Leaf)
+    }
+}
+
+function Find-BundledViceHook([string]$Root) {
+    if (-not $Root) { return $null }
+    $candidates = @(
+        (Join-Path $Root 'ViceHook.dll'),
+        (Join-Path (Split-Path -Parent $Root) 'third_party\vicehook\ViceHook.dll')
+    )
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return $c }
     }
     return $null
+}
+
+function ConvertTo-VersionOrNull([string]$Text) {
+    if (-not $Text) { return $null }
+    try { return [version]$Text.Trim() } catch { return $null }
+}
+
+function Get-OfficialViceHookInfo([string]$Path) {
+    $info = @{ Official = $false; Version = $null; FileVersion = '' }
+    if (-not $Path) { return $info }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $info }
+    try {
+        $vi = (Get-Item -LiteralPath $Path).VersionInfo
+        $fv = [string]$vi.FileVersion
+        $info.FileVersion = $fv
+        $info.Version = ConvertTo-VersionOrNull $fv
+        if (([string]$vi.ProductName).Trim() -ieq 'ViceHook') { $info.Official = $true }
+    } catch {}
+    if ($info.Official -and $info.Version) { return $info }
+    # 没有版本信息的一律按非官方处理（例如 VISE 的 ViceHook.dll 桥接器）
+    return $info
+}
+
+function Install-TequilaViceHook([string]$ModsDir) {
+    $src = Find-BundledViceHook $script:SourceRoot
+    if (-not $src) {
+        throw "安装包缺少 ViceHook.dll（龙舌兰需要官方 ViceHook 加载 GtaSub.asi）。请使用新版完整安装包。"
+    }
+    $dst = Join-Path $ModsDir 'ViceHook.dll'
+    $srcInfo = Get-OfficialViceHookInfo $src
+    $srcVer = if ($srcInfo.Version) { $srcInfo.Version } else { [version]'0.0.0.0' }
+    $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
+
+    if (Test-Path -LiteralPath $dst -PathType Leaf) {
+        $dstHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
+        if ($dstHash -ieq $srcHash) {
+            Show-Info ("ViceHook 已是安装包内置的官方版本 {0}，无需替换。" -f $srcVer)
+            return
+        }
+        $dstInfo = Get-OfficialViceHookInfo $dst
+        if ($dstInfo.Official -and $dstInfo.Version -and ($dstInfo.Version -ge $srcVer)) {
+            Show-Info ("检测到已安装的官方 ViceHook {0}（不低于安装包内置 {1}），保留现有版本。" -f $dstInfo.Version, $srcVer)
+            return
+        }
+        $bak = $dst + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+        Copy-Item -LiteralPath $dst -Destination $bak -Force
+        if ($dstInfo.Official) {
+            Show-Warn ("旧版官方 ViceHook {0} 已备份为 {1}，将替换为安装包内置的 {2}。" -f $dstInfo.FileVersion, (Split-Path -Leaf $bak), $srcVer)
+        } else {
+            Show-Warn ("现有 ViceHook.dll 不是官方原件（无版本信息，多为 VISE 的桥接器，龙舌兰下不能加载脚本）；已备份为 {0}，改放官方 ViceHook {1}。" -f (Split-Path -Leaf $bak), $srcVer)
+        }
+    }
+    Copy-Item -LiteralPath $src -Destination $dst -Force
+    Show-Info ("已放置官方 ViceHook {0}: {1}" -f $srcVer, $dst)
+}
+
+function Disable-StaleLoaderFile([string]$Path) {
+    if (-not $Path) { return }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $parent = Split-Path -Parent $Path
+    $leaf = Split-Path -Leaf $Path
+    $newName = $leaf + '.disabled-by-installer'
+    if (Test-Path -LiteralPath (Join-Path $parent $newName)) {
+        $newName = $leaf + '.disabled-by-installer-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+    }
+    Rename-Item -LiteralPath $Path -NewName $newName -Force
+    Show-Info ("已停用旧版中转文件: {0}" -f (Join-Path $parent $newName))
+}
+
+function Set-TequilaIni([string]$AppDir, [string]$ModsDir) {
+    $iniPath = Join-Path $AppDir 'GtaSub.ini'
+    $python = Join-Path $AppDir 'GameSub\runtime\python.exe'
+    $appPy = Join-Path $AppDir 'GameSub\app'
+    $res = Join-Path $AppDir 'GameSub\resources.json'
+    $lines = New-Object System.Collections.Generic.List[string]
+    if (Test-Path -LiteralPath $iniPath -PathType Leaf) {
+        foreach ($raw in [IO.File]::ReadAllLines($iniPath, [System.Text.Encoding]::UTF8)) { $lines.Add([string]$raw) }
+    } else {
+        $lines.Add('# GtaSub 配置（改设置会自动写回）')
+    }
+
+    # 记录已有键所在行（键名大小写不敏感）
+    $keyLine = @{}
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i].Trim()
+        if ($line.Length -eq 0) { continue }
+        if (($line[0] -eq '#') -or ($line[0] -eq ';') -or ($line[0] -eq '[')) { continue }
+        $eq = $line.IndexOf('=')
+        if ($eq -le 0) { continue }
+        $k = $line.Substring(0, $eq).Trim().ToLowerInvariant()
+        if (-not $keyLine.ContainsKey($k)) { $keyLine[$k] = $i }
+    }
+
+    $wanted = [ordered]@{
+        'python' = $python
+        'app' = $appPy
+        'resources' = $res
+    }
+    foreach ($k in $wanted.Keys) {
+        $v = [string]$wanted[$k]
+        if ($keyLine.ContainsKey($k)) {
+            $lines[$keyLine[$k]] = ("{0}={1}" -f $k, $v)
+        } else {
+            $lines.Add(("{0}={1}" -f $k, $v))
+        }
+    }
+
+    # game_process：保留用户已有名单，只补 tequila / tequila-native
+    $gpDefault = 'gta6,gtavi,gtav,larp,jaxe,cnf,foxhound,darner,vodka,tequila,tequila-native'
+    if ($keyLine.ContainsKey('game_process')) {
+        $gpRaw = $lines[$keyLine['game_process']]
+        $eq = $gpRaw.IndexOf('=')
+        $gpVal = if ($eq -ge 0) { $gpRaw.Substring($eq + 1).Trim() } else { '' }
+        $tokens = New-Object System.Collections.Generic.List[string]
+        foreach ($tk in $gpVal.Split(',')) {
+            $t = $tk.Trim()
+            if ($t.Length -gt 0) { $tokens.Add($t) }
+        }
+        foreach ($need in @('tequila', 'tequila-native')) {
+            $has = $false
+            foreach ($tk in $tokens) { if ($tk -ieq $need) { $has = $true } }
+            if (-not $has) { $tokens.Add($need) }
+        }
+        $lines[$keyLine['game_process']] = ('game_process=' + ($tokens -join ','))
+    } else {
+        $lines.Add('game_process=' + $gpDefault)
+    }
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [IO.File]::WriteAllLines($iniPath, $lines.ToArray(), $utf8NoBom)
+    Show-Info ("已写入配置: {0}" -f $iniPath)
+}
+
+function Install-TequilaNativeTarget([hashtable]$t) {
+    $modsDir = $t.ModsDir
+    if (-not (Test-Path -LiteralPath $modsDir)) {
+        New-Item -ItemType Directory -Force -Path $modsDir | Out-Null
+    }
+
+    $appDir = Join-Path $modsDir 'GtaSub'
+    $asiPath = Join-Path $modsDir 'GtaSub.asi'
+    Install-AppFolder $appDir
+    Copy-AsiFile $asiPath
+    Verify-Install $appDir $asiPath
+
+    # 官方 ViceHook 会自己加载同目录的 GtaSub.asi；不需要也不应该再放 GtaSubLoader.dll 中转
+    Disable-StaleLoaderFile (Join-Path $modsDir 'GtaSubLoader.dll')
+
+    $nativeModsDir = $t.TequilaNativeModsDir
+    if ($nativeModsDir -and (Test-Path -LiteralPath $nativeModsDir -PathType Container)) {
+        Disable-StaleLoaderFile (Join-Path $nativeModsDir 'GtaSubLoader.dll')
+        $sameDir = ([IO.Path]::GetFullPath($modsDir).TrimEnd('\') -ieq [IO.Path]::GetFullPath($nativeModsDir).TrimEnd('\'))
+        $staleNativeEntry = Join-Path $nativeModsDir 'GtaSubNative.asi'
+        if (Test-Path -LiteralPath $staleNativeEntry -PathType Leaf) {
+            Remove-Item -LiteralPath $staleNativeEntry -Force
+        }
+        $staleSameName = Join-Path $nativeModsDir 'GtaSub.asi'
+        if (-not $sameDir -and (Test-Path -LiteralPath $staleSameName -PathType Leaf)) {
+            Remove-Item -LiteralPath $staleSameName -Force
+        }
+    }
+
+    Install-TequilaViceHook $modsDir
+    Set-TequilaIni $appDir $modsDir
+    Warn-OldEnvVars
+
+    $viceHookPath = Join-Path $modsDir 'ViceHook.dll'
+    $iniPath = Join-Path $appDir 'GtaSub.ini'
+    if (-not (Test-Path -LiteralPath $viceHookPath -PathType Leaf)) {
+        throw ("安装后校验失败，缺少: {0}" -f $viceHookPath)
+    }
+    if (-not (Test-Path -LiteralPath $iniPath -PathType Leaf)) {
+        throw ("安装后校验失败，缺少: {0}" -f $iniPath)
+    }
+
+    Show-Info ""
+    Show-Success "Tequila（龙舌兰）原生 mods 安装成功"
+    Show-Info ("程序目录 : {0}" -f $appDir)
+    Show-Info ("插件文件 : {0}" -f $asiPath)
+    Show-Info ("ViceHook : {0}" -f $viceHookPath)
+    Show-Info ("配置文件 : {0}" -f $iniPath)
+    Show-Info ("状态文件 : {0}" -f (Join-Path $modsDir 'AudioProbe.state'))
+    if (-not $t.TequilaNativePrepared) {
+        Show-Info "提示：还没在龙舌兰里开启过「原生模式」时没有 native\tequila.exe；以后要开原生模式直接在启动器里开即可，mods 目录不用再动。"
+    }
+    Show-Info "请先退出游戏，再启动龙舌兰（经典 / 原生模式都可以）；直接点 Play，不用进游戏手改 GtaSub.ini。"
 }
 
 function Resolve-NativeTargets([string]$Selected) {
@@ -549,6 +772,22 @@ function Resolve-NativeTargets([string]$Selected) {
     # 直接选到了 mods 目录
     if ($leaf -ieq 'mods') {
         $root = Split-Path -Parent $dir
+        # Tequila（龙舌兰）：根目录带 tequila.exe / tequila-launcher.exe / ModLibrary 等
+        $teqMods = Get-TequilaNativeInfo $root
+        if ($teqMods) {
+            return @{
+                Root = $teqMods.Root
+                ModsDir = $dir
+                Kind = 'Tequila（龙舌兰）原生 mods'
+                DisableNativeMods = $false
+                WarnNoMods = $false
+                OtherViseAsi = @(Get-OtherVisePaths $teqMods.Root $dir)
+                IsTequila = $true
+                TequilaNativeDir = $teqMods.NativeDir
+                TequilaNativeModsDir = $teqMods.NativeModsDir
+                TequilaNativePrepared = $teqMods.NativePrepared
+            }
+        }
         $kind = '启动器原生 mods（ViceHook / LARP 原生）'
         $disableNative = $false
         $warnNoMods = $false
@@ -627,6 +866,25 @@ function Resolve-NativeTargets([string]$Selected) {
         }
     }
 
+    # Tequila（龙舌兰）：根目录有 tequila.exe / tequila-launcher.exe（全新安装也有）或 native\tequila.exe；
+    # 经典模式和原生模式都读根目录下的 mods，安装器把 GtaSub.asi + 官方 ViceHook.dll + GtaSub\ 都放这里。
+    $teq = Get-TequilaNativeInfo $dir
+    if ($teq) {
+        $modsDir = Join-Path $teq.Root 'mods'
+        return @{
+            Root = $teq.Root
+            ModsDir = $modsDir
+            Kind = 'Tequila（龙舌兰）原生 mods'
+            DisableNativeMods = $false
+            WarnNoMods = $false
+            OtherViseAsi = @(Get-OtherVisePaths $teq.Root $modsDir)
+            IsTequila = $true
+            TequilaNativeDir = $teq.NativeDir
+            TequilaNativeModsDir = $teq.NativeModsDir
+            TequilaNativePrepared = $teq.NativePrepared
+        }
+    }
+
     # VODKA（只是一类启动器，不写死为唯一选择）
     $looksVodka = (
         (Test-Path -LiteralPath (Join-Path $dir 'vodka.exe') -PathType Leaf) -or
@@ -681,20 +939,6 @@ function Resolve-NativeTargets([string]$Selected) {
         }
     }
 
-    # Tequila（龙舌兰）：native\tequila.exe 存在即识别；经典模式仍用根 mods，native 模式另外放 native\mods 入口
-    $teq = Get-TequilaNativeInfo $dir
-    if ($teq) {
-        $modsDir = Join-Path $teq.Root 'mods'
-        return @{
-            Root = $teq.Root
-            ModsDir = $modsDir
-            Kind = 'Tequila 原生 mods（ViceHook / LARP 原生）'
-            DisableNativeMods = $false
-            WarnNoMods = $false
-            OtherViseAsi = @(Get-OtherVisePaths $teq.Root $modsDir)
-        }
-    }
-
     # 通用启动器：目录下已有 mods 文件夹
     if (Test-Path -LiteralPath (Join-Path $dir 'mods') -PathType Container) {
         $modsDir = Join-Path $dir 'mods'
@@ -708,7 +952,7 @@ function Resolve-NativeTargets([string]$Selected) {
         }
     }
 
-    throw ("没检测到启动器使用的是 VISE 还是原生 mods 加载器。请选择启动器文件夹：VODKA 根目录（有 vodka.exe）、LarpCity 的 Larp 或 Larp\bin、VIctory、Darner 等。")
+    throw ("没检测到启动器使用的是 VISE 还是原生 mods 加载器。请选择启动器文件夹：VODKA 根目录（有 vodka.exe）、LarpCity 的 Larp 或 Larp\bin、Tequila（龙舌兰）根目录、VIctory、Darner 等。")
 }
 
 function Resolve-AutoTarget([string]$Selected) {
@@ -771,6 +1015,11 @@ function Install-NativeTarget([hashtable]$t) {
 
     Disable-OtherLoaderAsi @($t.OtherViseAsi) 'VISE'
 
+    if ($t.IsTequila) {
+        Install-TequilaNativeTarget $t
+        return
+    }
+
     $appDir = Join-Path $t.ModsDir 'GtaSub'
     $asiPath = Join-Path $t.ModsDir 'GtaSub.asi'
     $loaderPath = Join-Path $t.ModsDir 'GtaSubLoader.dll'
@@ -785,26 +1034,6 @@ function Install-NativeTarget([hashtable]$t) {
         throw ("原生加载入口复制失败: {0}" -f $loaderPath)
     }
 
-    # Tequila（龙舌兰）native 模式另有独立 native\mods 读取目录，也放一份同名 loader 兜底
-    $teq = Get-TequilaNativeInfo $t.Root
-    $nativeLoaderPath = $null
-    if ($teq) {
-        $nativeLoaderPath = Join-Path $teq.NativeModsDir 'GtaSubLoader.dll'
-        Copy-AsiFile $nativeLoaderPath
-        $sameDir = ([IO.Path]::GetFullPath($t.ModsDir).TrimEnd('\') -ieq [IO.Path]::GetFullPath($teq.NativeModsDir).TrimEnd('\'))
-        $staleNativeEntry = Join-Path $teq.NativeModsDir 'GtaSubNative.asi'
-        if (Test-Path -LiteralPath $staleNativeEntry -PathType Leaf) {
-            Remove-Item -LiteralPath $staleNativeEntry -Force
-        }
-        $staleSameName = Join-Path $teq.NativeModsDir 'GtaSub.asi'
-        if (-not $sameDir -and (Test-Path -LiteralPath $staleSameName -PathType Leaf)) {
-            Remove-Item -LiteralPath $staleSameName -Force
-        }
-        if (-not (Test-Path -LiteralPath $nativeLoaderPath -PathType Leaf)) {
-            throw ("Tequila native 入口复制失败: {0}" -f $nativeLoaderPath)
-        }
-    }
-
     Warn-OldEnvVars
 
     Show-Info ""
@@ -812,9 +1041,6 @@ function Install-NativeTarget([hashtable]$t) {
     Show-Info ("程序目录 : {0}" -f $appDir)
     Show-Info ("插件文件 : {0}" -f $asiPath)
     Show-Info ("原生加载入口 : {0}" -f $loaderPath)
-    if ($nativeLoaderPath) {
-        Show-Info ("Tequila native 入口 : {0}" -f $nativeLoaderPath)
-    }
     Show-Info ("状态文件 : {0}" -f (Join-Path $t.ModsDir 'AudioProbe.state'))
     Show-Info "请先退出游戏，再启动启动器；如果启动器有模组页，确认 GtaSub.asi、GtaSubLoader.dll 已开启。"
 }
@@ -1005,7 +1231,7 @@ function Show-InstallerGui([string]$InitialTarget) {
     $btnChoose.Cursor = [System.Windows.Forms.Cursors]::Hand
 
     $lblHint = New-Object System.Windows.Forms.Label
-    $lblHint.Text = "支持 VODKA、LarpCity / LARP、LMB、VIctory、Darner 等启动器。`r`nCoroq 用户选中 Coroq 文件夹时会弹出 ViceHook 手动安装提示；安装器会按实际加载方式自动安装。"
+    $lblHint.Text = "支持 VODKA、LarpCity / LARP、LMB、Tequila（龙舌兰）、VIctory、Darner 等启动器。`r`nCoroq 用户选中 Coroq 文件夹时会弹出 ViceHook 手动安装提示；安装器会按实际加载方式自动安装。"
     $lblHint.Font = $fontSub
     $lblHint.ForeColor = [System.Drawing.Color]::FromArgb(105, 112, 124)
     $lblHint.AutoSize = $false
@@ -1080,7 +1306,7 @@ function Show-InstallerGui([string]$InitialTarget) {
     $btnChoose.Add_Click({
         try {
             $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-            $dlg.Description = '请选择启动器文件夹：VODKA 选有 vodka.exe 的目录；LarpCity 选 Larp 或 Larp\bin；LMB 选有 larp.exe 的根目录；VIctory / Darner 选有启动器 exe 的目录。'
+            $dlg.Description = '请选择启动器文件夹：VODKA 选有 vodka.exe 的目录；LarpCity 选 Larp 或 Larp\bin；LMB 选有 larp.exe 的根目录；Tequila（龙舌兰）选有 tequila-launcher.exe 或 tequila.exe 的根目录；VIctory / Darner 选有启动器 exe 的目录。'
             $dlg.ShowNewFolderButton = $false
             if ($script:SelectedFolder -and (Test-Path -LiteralPath $script:SelectedFolder)) {
                 $dlg.SelectedPath = $script:SelectedFolder
@@ -1167,11 +1393,11 @@ if ($Cli -or $Silent -or $Mode) {
         $autoMode = -not $Mode
         if (-not $Target) {
             if ($autoMode) {
-                $desc = "请选择启动器文件夹：VODKA 选有 vodka.exe 的文件夹；LarpCity 选 Larp 或 Larp\bin；VIctory / Darner 选有对应启动器 exe 的文件夹。"
+                $desc = "请选择启动器文件夹：VODKA 选有 vodka.exe 的文件夹；LarpCity 选 Larp 或 Larp\bin；Tequila（龙舌兰）选有 tequila-launcher.exe / tequila.exe 的根目录；VIctory / Darner 选有对应启动器 exe 的文件夹。"
             } elseif ($Mode -eq 'vise') {
                 $desc = "选择 VISE 所在运行器目录（可以看到 plugins、xinput1_4.dll 或 vise 相关文件）。LarpCity 是 Larp\bin，VODKA 是 vodka.exe 所在目录。"
             } else {
-                $desc = "选择启动器文件夹：VODKA 根目录、LarpCity 的 Larp 或 Larp\bin、VIctory、Darner，或有 mods 文件夹的启动器目录。"
+                $desc = "选择启动器文件夹：VODKA 根目录、LarpCity 的 Larp 或 Larp\bin、Tequila（龙舌兰）根目录、VIctory、Darner，或有 mods 文件夹的启动器目录。"
             }
             $Target = Select-FolderDialog $desc
             if (-not $Target) {
