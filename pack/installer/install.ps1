@@ -99,10 +99,29 @@ function Assert-NotCoroqTarget([string]$Dir) {
     }
 }
 
+function Test-VodkaExe([string]$Dir) {
+    if (-not $Dir) { return $false }
+    foreach ($n in @('vodka.exe', 'vodka-launcher.exe', 'vodka-continued.exe', 'vodka-continued-launcher.exe')) {
+        if (Test-Path -LiteralPath (Join-Path $Dir $n) -PathType Leaf) { return $true }
+    }
+    return $false
+}
+
 function Get-LauncherConfig([string]$Root) {
     $result = @{ CustomModsDir = ''; DisableNativeMods = $false }
-    $cfg = Join-Path $Root 'launcher-config.json'
-    if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) { return $result }
+    $candidates = @((Join-Path $Root 'launcher-config.json'))
+    if ((Test-Path -LiteralPath (Join-Path $Root 'vodka-continued.exe') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $Root 'vodka-continued-launcher.exe') -PathType Leaf)) {
+        $appData = [Environment]::GetFolderPath('ApplicationData')
+        if ($appData) {
+            $candidates += (Join-Path $appData 'app.skuza.vodka\launcher-config.json')
+        }
+    }
+    $cfg = $null
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { $cfg = $c; break }
+    }
+    if (-not $cfg) { return $result }
     try {
         $j = Get-Content -LiteralPath $cfg -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($j.paths -and $j.paths.modsDir) {
@@ -137,7 +156,7 @@ function Test-SourcePackage {
         }
     }
     if (-not (Find-BundledViceHook $script:SourceRoot)) {
-        throw "安装包不完整，缺少 ViceHook.dll（压缩包根目录，龙舌兰/Tequila 安装需要）"
+        throw "安装包不完整，缺少 ViceHook.dll（压缩包根目录，Tequila / VODKA 原生 mods 安装需要）"
     }
 }
 
@@ -592,10 +611,11 @@ function Get-OfficialViceHookInfo([string]$Path) {
     return $info
 }
 
-function Install-TequilaViceHook([string]$ModsDir) {
+function Install-BundledViceHook([string]$ModsDir) {
+    if (-not (Test-Path -LiteralPath $ModsDir -PathType Container)) { New-Item -ItemType Directory -Force -Path $ModsDir | Out-Null }
     $src = Find-BundledViceHook $script:SourceRoot
     if (-not $src) {
-        throw "安装包缺少 ViceHook.dll（龙舌兰需要官方 ViceHook 加载 GtaSub.asi）。请使用新版完整安装包。"
+        throw "安装包缺少 ViceHook.dll（原生 mods 需要官方 ViceHook 加载 GtaSub.asi）。请使用新版完整安装包。"
     }
     $dst = Join-Path $ModsDir 'ViceHook.dll'
     $srcInfo = Get-OfficialViceHookInfo $src
@@ -618,7 +638,7 @@ function Install-TequilaViceHook([string]$ModsDir) {
         if ($dstInfo.Official) {
             Show-Warn ("旧版官方 ViceHook {0} 已备份为 {1}，将替换为安装包内置的 {2}。" -f $dstInfo.FileVersion, (Split-Path -Leaf $bak), $srcVer)
         } else {
-            Show-Warn ("现有 ViceHook.dll 不是官方原件（无版本信息，多为 VISE 的桥接器，龙舌兰下不能加载脚本）；已备份为 {0}，改放官方 ViceHook {1}。" -f (Split-Path -Leaf $bak), $srcVer)
+            Show-Warn ("现有 ViceHook.dll 不是官方原件（无版本信息，多为 VISE 的桥接器，VODKA / 原生 mods 下不能加载脚本）；已备份为 {0}，改放官方 ViceHook {1}。" -f (Split-Path -Leaf $bak), $srcVer)
         }
     }
     Copy-Item -LiteralPath $src -Destination $dst -Force
@@ -731,7 +751,7 @@ function Install-TequilaNativeTarget([hashtable]$t) {
         }
     }
 
-    Install-TequilaViceHook $modsDir
+    Install-BundledViceHook $modsDir
     Set-TequilaIni $appDir $modsDir
     Warn-OldEnvVars
 
@@ -766,7 +786,7 @@ function Resolve-NativeTargets([string]$Selected) {
     $leaf = Split-Path -Leaf $dir
 
     if ($leaf -ieq 'plugins') {
-        throw "选到的是 plugins 文件夹，但没检测到 VISE 加载器。请选择启动器文件夹（有 vodka.exe / larp.exe / darner.exe 等 exe 的目录，或 LarpCity 的 Larp 目录）。"
+        throw "选到的是 plugins 文件夹，但没检测到 VISE 加载器。请选择启动器文件夹（有 vodka.exe / vodka-continued.exe / larp.exe / darner.exe 等 exe 的目录，或 LarpCity 的 Larp 目录）。"
     }
 
     # 直接选到了 mods 目录
@@ -794,7 +814,7 @@ function Resolve-NativeTargets([string]$Selected) {
         if ((Test-Path -LiteralPath (Join-Path $root 'bin\larp.exe') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $root 'larp.exe') -PathType Leaf)) {
             $kind = 'LarpCity / LARP 原生 mods'
             $warnNoMods = $true
-        } elseif ((Test-Path -LiteralPath (Join-Path $root 'vodka.exe') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $root 'vodka-launcher.exe') -PathType Leaf) -or (Test-Path -LiteralPath (Join-Path $root 'launcher-config.json') -PathType Leaf)) {
+        } elseif ((Test-VodkaExe $root) -or (Test-Path -LiteralPath (Join-Path $root 'launcher-config.json') -PathType Leaf)) {
             $kind = 'VODKA 原生 mods（ViceHook / LARP 原生）'
             $cfg = Get-LauncherConfig $root
             $disableNative = [bool]$cfg.DisableNativeMods
@@ -886,11 +906,7 @@ function Resolve-NativeTargets([string]$Selected) {
     }
 
     # VODKA（只是一类启动器，不写死为唯一选择）
-    $looksVodka = (
-        (Test-Path -LiteralPath (Join-Path $dir 'vodka.exe') -PathType Leaf) -or
-        (Test-Path -LiteralPath (Join-Path $dir 'vodka-launcher.exe') -PathType Leaf) -or
-        (Test-Path -LiteralPath (Join-Path $dir 'launcher-config.json') -PathType Leaf)
-    )
+    $looksVodka = ((Test-VodkaExe $dir) -or (Test-Path -LiteralPath (Join-Path $dir 'launcher-config.json') -PathType Leaf))
     if ($looksVodka) {
         $cfg = Get-LauncherConfig $dir
         $modsDir = Resolve-CustomModsDir $dir $cfg.CustomModsDir
@@ -952,7 +968,7 @@ function Resolve-NativeTargets([string]$Selected) {
         }
     }
 
-    throw ("没检测到启动器使用的是 VISE 还是原生 mods 加载器。请选择启动器文件夹：VODKA 根目录（有 vodka.exe）、LarpCity 的 Larp 或 Larp\bin、Tequila（龙舌兰）根目录、VIctory、Darner 等。")
+    throw ("没检测到启动器使用的是 VISE 还是原生 mods 加载器。请选择启动器文件夹：VODKA / Vodka Continued 根目录（有 vodka.exe 或 vodka-continued.exe）、LarpCity 的 Larp 或 Larp\bin、Tequila（龙舌兰）根目录、VIctory、Darner 等。")
 }
 
 function Resolve-AutoTarget([string]$Selected) {
@@ -985,7 +1001,7 @@ function Resolve-AutoTarget([string]$Selected) {
     if ($vrunner) {
         $brand = ''
         if (Get-LmbRootForRunner $vrunner) { $brand = '（LMB）' }
-        elseif (Test-Path -LiteralPath (Join-Path $vrunner 'vodka.exe') -PathType Leaf) { $brand = '（VODKA）' }
+        elseif (Test-VodkaExe $vrunner) { $brand = '（VODKA / Vodka Continued）' }
         elseif (Test-Path -LiteralPath (Join-Path $vrunner 'larp.exe') -PathType Leaf) { $brand = '（LarpCity）' }
         elseif (Test-Path -LiteralPath (Join-Path $vrunner 'victory.exe') -PathType Leaf) { $brand = '（VIctory）' }
         elseif (Test-Path -LiteralPath (Join-Path $vrunner 'darner.exe') -PathType Leaf) { $brand = '（Darner）' }
@@ -1020,6 +1036,10 @@ function Install-NativeTarget([hashtable]$t) {
         return
     }
 
+    if ($t.Kind -like 'VODKA 原生 mods*') {
+        Install-BundledViceHook $t.ModsDir
+    }
+
     $appDir = Join-Path $t.ModsDir 'GtaSub'
     $asiPath = Join-Path $t.ModsDir 'GtaSub.asi'
     $loaderPath = Join-Path $t.ModsDir 'GtaSubLoader.dll'
@@ -1042,7 +1062,11 @@ function Install-NativeTarget([hashtable]$t) {
     Show-Info ("插件文件 : {0}" -f $asiPath)
     Show-Info ("原生加载入口 : {0}" -f $loaderPath)
     Show-Info ("状态文件 : {0}" -f (Join-Path $t.ModsDir 'AudioProbe.state'))
-    Show-Info "请先退出游戏，再启动启动器；如果启动器有模组页，确认 GtaSub.asi、GtaSubLoader.dll 已开启。"
+    if ($t.Kind -like 'VODKA 原生 mods*') {
+        Show-Info "请先退出游戏，再启动启动器；到 Mods 页确认当前档案里的 ViceHook.dll、GtaSub.asi、GtaSubLoader.dll 已开启。"
+    } else {
+        Show-Info "请先退出游戏，再启动启动器；如果启动器有模组页，确认 GtaSub.asi、GtaSubLoader.dll 已开启。"
+    }
 }
 
 function Install-Native([string]$Selected) {
@@ -1306,7 +1330,7 @@ function Show-InstallerGui([string]$InitialTarget) {
     $btnChoose.Add_Click({
         try {
             $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-            $dlg.Description = '请选择启动器文件夹：VODKA 选有 vodka.exe 的目录；LarpCity 选 Larp 或 Larp\bin；LMB 选有 larp.exe 的根目录；Tequila（龙舌兰）选有 tequila-launcher.exe 或 tequila.exe 的根目录；VIctory / Darner 选有启动器 exe 的目录。'
+            $dlg.Description = '请选择启动器文件夹：VODKA / Vodka Continued 选有 vodka.exe 或 vodka-continued.exe 的目录；LarpCity 选 Larp 或 Larp\bin；LMB 选有 larp.exe 的根目录；Tequila（龙舌兰）选有 tequila-launcher.exe 或 tequila.exe 的根目录；VIctory / Darner 选有启动器 exe 的目录。'
             $dlg.ShowNewFolderButton = $false
             if ($script:SelectedFolder -and (Test-Path -LiteralPath $script:SelectedFolder)) {
                 $dlg.SelectedPath = $script:SelectedFolder
@@ -1393,11 +1417,11 @@ if ($Cli -or $Silent -or $Mode) {
         $autoMode = -not $Mode
         if (-not $Target) {
             if ($autoMode) {
-                $desc = "请选择启动器文件夹：VODKA 选有 vodka.exe 的文件夹；LarpCity 选 Larp 或 Larp\bin；Tequila（龙舌兰）选有 tequila-launcher.exe / tequila.exe 的根目录；VIctory / Darner 选有对应启动器 exe 的文件夹。"
+                $desc = "请选择启动器文件夹：VODKA / Vodka Continued 选有 vodka.exe 或 vodka-continued.exe 的文件夹；LarpCity 选 Larp 或 Larp\bin；Tequila（龙舌兰）选有 tequila-launcher.exe / tequila.exe 的根目录；VIctory / Darner 选有对应启动器 exe 的文件夹。"
             } elseif ($Mode -eq 'vise') {
-                $desc = "选择 VISE 所在运行器目录（可以看到 plugins、xinput1_4.dll 或 vise 相关文件）。LarpCity 是 Larp\bin，VODKA 是 vodka.exe 所在目录。"
+                $desc = "选择 VISE 所在运行器目录（可以看到 plugins、xinput1_4.dll 或 vise 相关文件）。LarpCity 是 Larp\bin，VODKA / Vodka Continued 是 vodka.exe 或 vodka-continued.exe 所在目录。"
             } else {
-                $desc = "选择启动器文件夹：VODKA 根目录、LarpCity 的 Larp 或 Larp\bin、Tequila（龙舌兰）根目录、VIctory、Darner，或有 mods 文件夹的启动器目录。"
+                $desc = "选择启动器文件夹：VODKA / Vodka Continued 根目录、LarpCity 的 Larp 或 Larp\bin、Tequila（龙舌兰）根目录、VIctory、Darner，或有 mods 文件夹的启动器目录。"
             }
             $Target = Select-FolderDialog $desc
             if (-not $Target) {
